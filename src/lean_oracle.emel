@@ -2,7 +2,7 @@
 # CabiAsm.alignUp, CabiAsm.frameSize16, CabiAsm.encodeAddImm64Bytes, CabiAsm.decodeAddImm64Bytes, CabiAsm.encodeSubImm64Bytes, CabiAsm.decodeSubImm64Bytes, CabiAsm.encodeMovz64Bytes, CabiAsm.decodeMovz64Bytes. Do not edit.
 
 import LeanRt
-import LeanRt.{Obj, Desc}
+import LeanRt.{Obj}
 import Std.Dynamic.{Encode, Decode}
 
 # CabiAsm.AddImmFields
@@ -11,8 +11,26 @@ pub enum AddImmFields {
 }
   derive Eq, Show, Encode, Decode
 
-pub fn desc_add_imm_fields() -> Desc {
-  LeanRt.d_type(|| [LeanRt.d_ctor("Fields", 0, [LeanRt.d_nat(), LeanRt.d_nat(), LeanRt.d_nat()])])
+pub fn to_obj_add_imm_fields(v: AddImmFields) -> Obj {
+  v match {
+    AddImmFields.Fields(f_0, f_1, f_2) -> Obj.Ctor3(
+      0,
+      LeanRt.of_nat(f_0),
+      LeanRt.of_nat(f_1),
+      LeanRt.of_nat(f_2),
+    )
+  }
+}
+
+pub fn from_obj_add_imm_fields(o: Obj) -> AddImmFields {
+  o match {
+    Obj.Ctor3(0, f_0, f_1, f_2) -> AddImmFields.Fields(
+      LeanRt.to_nat(f_0),
+      LeanRt.to_nat(f_1),
+      LeanRt.to_nat(f_2),
+    )
+    _ -> panic("leanfran-emela: unexpected constructor for AddImmFields")
+  }
 }
 
 # CabiAsm.MovzFields
@@ -21,533 +39,319 @@ pub enum MovzFields {
 }
   derive Eq, Show, Encode, Decode
 
-pub fn desc_movz_fields() -> Desc {
-  LeanRt.d_type(|| [LeanRt.d_ctor("Fields", 0, [LeanRt.d_nat(), LeanRt.d_nat(), LeanRt.d_nat()])])
+pub fn to_obj_movz_fields(v: MovzFields) -> Obj {
+  v match {
+    MovzFields.Fields(f_0, f_1, f_2) -> Obj.Ctor3(
+      0,
+      LeanRt.of_nat(f_0),
+      LeanRt.of_nat(f_1),
+      LeanRt.of_nat(f_2),
+    )
+  }
+}
+
+pub fn from_obj_movz_fields(o: Obj) -> MovzFields {
+  o match {
+    Obj.Ctor3(0, f_0, f_1, f_2) -> MovzFields.Fields(
+      LeanRt.to_nat(f_0),
+      LeanRt.to_nat(f_1),
+      LeanRt.to_nat(f_2),
+    )
+    _ -> panic("leanfran-emela: unexpected constructor for MovzFields")
+  }
 }
 
 pub fn align_up(a_0: Int, a_1: Int) -> Int {
-  LeanRt.output(
-    lean_CabiAsm_dalignUp(LeanRt.input(a_0, LeanRt.d_nat()), LeanRt.input(a_1, LeanRt.d_nat())),
-    LeanRt.d_nat(),
-  )
+  LeanRt.to_nat(lean_CabiAsm_dalignUp(LeanRt.of_nat(a_0), LeanRt.of_nat(a_1)))
 }
 
 pub fn frame_size16(a_0: Int) -> Int {
-  LeanRt.output(lean_CabiAsm_dframeSize16(LeanRt.input(a_0, LeanRt.d_nat())), LeanRt.d_nat())
+  LeanRt.to_nat(lean_CabiAsm_dframeSize16(LeanRt.of_nat(a_0)))
 }
 
 pub fn encode_add_imm64_bytes(a_0: Int, a_1: Int, a_2: Int) -> List[Int] {
-  LeanRt.output(
-    lean_CabiAsm_dencodeAddImm64Bytes(
-      LeanRt.input(a_0, LeanRt.d_nat()),
-      LeanRt.input(a_1, LeanRt.d_nat()),
-      LeanRt.input(a_2, LeanRt.d_nat()),
-    ),
-    LeanRt.d_list(LeanRt.d_nat()),
+  LeanRt.to_nat_list(
+    lean_CabiAsm_dencodeAddImm64Bytes(LeanRt.of_nat(a_0), LeanRt.of_nat(a_1), LeanRt.of_nat(a_2)),
   )
 }
 
 pub fn decode_add_imm64_bytes(a_0: List[Int]) -> Option[AddImmFields] {
-  LeanRt.output(
-    lean_CabiAsm_ddecodeAddImm64Bytes(LeanRt.input(a_0, LeanRt.d_list(LeanRt.d_nat()))),
-    LeanRt.d_option(desc_add_imm_fields()),
+  LeanRt.to_option_with(
+    lean_CabiAsm_ddecodeAddImm64Bytes(LeanRt.of_nat_list(a_0)),
+    from_obj_add_imm_fields,
   )
 }
 
 pub fn encode_sub_imm64_bytes(a_0: Int, a_1: Int, a_2: Int) -> List[Int] {
-  LeanRt.output(
-    lean_CabiAsm_dencodeSubImm64Bytes(
-      LeanRt.input(a_0, LeanRt.d_nat()),
-      LeanRt.input(a_1, LeanRt.d_nat()),
-      LeanRt.input(a_2, LeanRt.d_nat()),
-    ),
-    LeanRt.d_list(LeanRt.d_nat()),
+  LeanRt.to_nat_list(
+    lean_CabiAsm_dencodeSubImm64Bytes(LeanRt.of_nat(a_0), LeanRt.of_nat(a_1), LeanRt.of_nat(a_2)),
   )
 }
 
 pub fn decode_sub_imm64_bytes(a_0: List[Int]) -> Option[AddImmFields] {
-  LeanRt.output(
-    lean_CabiAsm_ddecodeSubImm64Bytes(LeanRt.input(a_0, LeanRt.d_list(LeanRt.d_nat()))),
-    LeanRt.d_option(desc_add_imm_fields()),
+  LeanRt.to_option_with(
+    lean_CabiAsm_ddecodeSubImm64Bytes(LeanRt.of_nat_list(a_0)),
+    from_obj_add_imm_fields,
   )
 }
 
 pub fn encode_movz64_bytes(a_0: Int, a_1: Int, a_2: Int) -> List[Int] {
-  LeanRt.output(
-    lean_CabiAsm_dencodeMovz64Bytes(
-      LeanRt.input(a_0, LeanRt.d_nat()),
-      LeanRt.input(a_1, LeanRt.d_nat()),
-      LeanRt.input(a_2, LeanRt.d_nat()),
-    ),
-    LeanRt.d_list(LeanRt.d_nat()),
+  LeanRt.to_nat_list(
+    lean_CabiAsm_dencodeMovz64Bytes(LeanRt.of_nat(a_0), LeanRt.of_nat(a_1), LeanRt.of_nat(a_2)),
   )
 }
 
 pub fn decode_movz64_bytes(a_0: List[Int]) -> Option[MovzFields] {
-  LeanRt.output(
-    lean_CabiAsm_ddecodeMovz64Bytes(LeanRt.input(a_0, LeanRt.d_list(LeanRt.d_nat()))),
-    LeanRt.d_option(desc_movz_fields()),
+  LeanRt.to_option_with(
+    lean_CabiAsm_ddecodeMovz64Bytes(LeanRt.of_nat_list(a_0)),
+    from_obj_movz_fields,
   )
 }
 
 # CabiAsm.alignUp
 fn lean_CabiAsm_dalignUp(x_1: Obj, x_2: Obj) -> Obj {
-  x_3 = LeanRt.nat(0)
-  x_4 = LeanRt.nat_dec_eq(x_2, x_3)
-  LeanRt.tag(x_4) match {
-    0 -> {
-      x_5 = LeanRt.nat_add(x_1, x_2)
-      x_6 = LeanRt.nat(1)
-      x_7 = LeanRt.nat_sub(x_5, x_6)
-      x_8 = LeanRt.nat_div(x_7, x_2)
-      LeanRt.nat_mul(x_8, x_2)
-    }
-    1 -> {
-      x_1
-    }
-    _ -> LeanRt.unreachable()
+  n_2 = LeanRt.unbox_nat(x_2)
+  if n_2 == 0 {
+    x_1
+  } else {
+    x_5 = LeanRt.i_add(LeanRt.unbox_nat(x_1), n_2)
+    x_7 = LeanRt.i_sub(x_5, 1)
+    x_8 = LeanRt.i_div(x_7, n_2)
+    Obj.Num(LeanRt.i_mul(x_8, n_2))
   }
 }
 
 # CabiAsm.frameSize16
 fn lean_CabiAsm_dframeSize16(x_1: Obj) -> Obj {
-  x_2 = LeanRt.nat(16)
-  lean_CabiAsm_dalignUp(x_1, x_2)
+  lean_CabiAsm_dalignUp(x_1, Obj.Num(16))
 }
 
 # CabiAsm.encodeAddImm64Bytes
 fn lean_CabiAsm_dencodeAddImm64Bytes(x_1: Obj, x_2: Obj, x_3: Obj) -> Obj {
-  x_4 = LeanRt.nat(8)
-  x_5 = LeanRt.nat_mod(x_2, x_4)
-  x_6 = LeanRt.nat(32)
-  x_7 = LeanRt.nat_mul(x_5, x_6)
-  x_8 = LeanRt.nat_add(x_7, x_1)
-  x_9 = LeanRt.nat(64)
-  x_10 = LeanRt.nat_mod(x_3, x_9)
-  x_11 = LeanRt.nat(4)
-  x_12 = LeanRt.nat_mul(x_10, x_11)
-  x_13 = LeanRt.nat(3)
-  x_14 = LeanRt.nat_shift_right(x_2, x_13)
-  x_15 = LeanRt.nat_add(x_12, x_14)
-  x_16 = LeanRt.nat(6)
-  x_17 = LeanRt.nat_shift_right(x_3, x_16)
-  x_18 = lean_CabiAsm_dencodeAddImm64Bytes_d_uclosed_u0()
-  x_19 = LeanRt.ctor(1, [x_17, x_18])
-  x_20 = LeanRt.ctor(1, [x_15, x_19])
-  x_21 = LeanRt.ctor(1, [x_8, x_20])
-  x_21
+  n_2 = LeanRt.unbox_nat(x_2)
+  n_3 = LeanRt.unbox_nat(x_3)
+  x_5 = Int64.bit_and(n_2, 7)
+  x_7 = LeanRt.i_shl(x_5, 5)
+  x_8 = LeanRt.i_add(x_7, LeanRt.unbox_nat(x_1))
+  x_10 = Int64.bit_and(n_3, 63)
+  x_12 = LeanRt.i_shl(x_10, 2)
+  x_14 = Int64.shift_right(n_2, 3)
+  x_15 = LeanRt.i_add(x_12, x_14)
+  x_17 = Int64.shift_right(n_3, 6)
+  x_19 = Obj.Ctor2(1, Obj.Num(x_17), LEAN_C_0)
+  x_20 = Obj.Ctor2(1, Obj.Num(x_15), x_19)
+  Obj.Ctor2(1, Obj.Num(x_8), x_20)
 }
 
 # CabiAsm.encodeAddImm64Bytes._closed_0
-fn lean_CabiAsm_dencodeAddImm64Bytes_d_uclosed_u0() -> Obj {
-  x_1 = LeanRt.nat(0)
-  x_2 = LeanRt.nat(145)
-  x_3 = LeanRt.ctor(1, [x_2, x_1])
-  x_3
-}
+const LEAN_C_0: Obj = Obj.Ctor2(1, Obj.Num(145), Obj.Num(0))
 
 # CabiAsm.decodeAddImm64Bytes
 fn lean_CabiAsm_ddecodeAddImm64Bytes(x_1: Obj) -> Obj {
-  LeanRt.tag(x_1) match {
-    1 -> {
-      x_2 = LeanRt.proj(x_1, 1)
-      LeanRt.tag(x_2) match {
-        1 -> {
-          x_3 = LeanRt.proj(x_2, 1)
-          LeanRt.tag(x_3) match {
-            1 -> {
-              x_4 = LeanRt.proj(x_3, 1)
-              LeanRt.tag(x_4) match {
-                1 -> {
-                  x_5 = LeanRt.proj(x_4, 1)
-                  LeanRt.tag(x_5) match {
-                    0 -> {
-                      x_6 = LeanRt.proj(x_1, 0)
-                      x_7 = LeanRt.proj(x_2, 0)
-                      x_8 = LeanRt.proj(x_3, 0)
-                      x_9 = LeanRt.proj(x_4, 0)
-                      x_10 = LeanRt.nat(256)
-                      x_11 = LeanRt.nat_dec_lt(x_6, x_10)
-                      LeanRt.tag(x_11) match {
-                        0 -> {
-                          x_12 = LeanRt.nat(0)
-                          x_12
-                        }
-                        1 -> {
-                          x_13 = LeanRt.nat_dec_lt(x_7, x_10)
-                          LeanRt.tag(x_13) match {
-                            0 -> {
-                              x_14 = LeanRt.nat(0)
-                              x_14
+  x_1 match {
+    Obj.Ctor2(1, f_1_0, x_2) -> {
+      x_2 match {
+        Obj.Ctor2(1, f_2_0, x_3) -> {
+          x_3 match {
+            Obj.Ctor2(1, f_3_0, x_4) -> {
+              x_4 match {
+                Obj.Ctor2(1, f_4_0, x_5) -> {
+                  x_5 match {
+                    Obj.Num(0) -> {
+                      if LeanRt.nat_lt_i(f_1_0, 256) {
+                        if LeanRt.nat_lt_i(f_2_0, 256) {
+                          if LeanRt.nat_lt_i(f_3_0, 64) {
+                            if LeanRt.nat_eq_i(f_4_0, 145) {
+                              x_22 = Int64.bit_and(LeanRt.unbox_nat(f_1_0), 31)
+                              x_24 = Int64.bit_and(LeanRt.unbox_nat(f_2_0), 3)
+                              x_26 = LeanRt.i_shl(x_24, 3)
+                              x_28 = Int64.shift_right(LeanRt.unbox_nat(f_1_0), 5)
+                              x_29 = LeanRt.i_add(x_26, x_28)
+                              x_30 = LeanRt.i_shl(LeanRt.unbox_nat(f_3_0), 6)
+                              x_32 = Int64.shift_right(LeanRt.unbox_nat(f_2_0), 2)
+                              x_33 = LeanRt.i_add(x_30, x_32)
+                              x_34 = Obj.Ctor3(0, Obj.Num(x_22), Obj.Num(x_29), Obj.Num(x_33))
+                              Obj.Ctor1(1, x_34)
+                            } else {
+                              Obj.Num(0)
                             }
-                            1 -> {
-                              x_15 = LeanRt.nat(64)
-                              x_16 = LeanRt.nat_dec_lt(x_8, x_15)
-                              LeanRt.tag(x_16) match {
-                                0 -> {
-                                  x_17 = LeanRt.nat(0)
-                                  x_17
-                                }
-                                1 -> {
-                                  x_18 = LeanRt.nat(145)
-                                  x_19 = LeanRt.nat_dec_eq(x_9, x_18)
-                                  LeanRt.tag(x_19) match {
-                                    0 -> {
-                                      x_20 = LeanRt.nat(0)
-                                      x_20
-                                    }
-                                    1 -> {
-                                      x_21 = LeanRt.nat(32)
-                                      x_22 = LeanRt.nat_mod(x_6, x_21)
-                                      x_23 = LeanRt.nat(4)
-                                      x_24 = LeanRt.nat_mod(x_7, x_23)
-                                      x_25 = LeanRt.nat(8)
-                                      x_26 = LeanRt.nat_mul(x_24, x_25)
-                                      x_27 = LeanRt.nat(5)
-                                      x_28 = LeanRt.nat_shift_right(x_6, x_27)
-                                      x_29 = LeanRt.nat_add(x_26, x_28)
-                                      x_30 = LeanRt.nat_mul(x_8, x_15)
-                                      x_31 = LeanRt.nat(2)
-                                      x_32 = LeanRt.nat_shift_right(x_7, x_31)
-                                      x_33 = LeanRt.nat_add(x_30, x_32)
-                                      x_34 = LeanRt.ctor(0, [x_22, x_29, x_33])
-                                      x_35 = LeanRt.ctor(1, [x_34])
-                                      x_35
-                                    }
-                                    _ -> LeanRt.unreachable()
-                                  }
-                                }
-                                _ -> LeanRt.unreachable()
-                              }
-                            }
-                            _ -> LeanRt.unreachable()
+                          } else {
+                            Obj.Num(0)
                           }
+                        } else {
+                          Obj.Num(0)
                         }
-                        _ -> LeanRt.unreachable()
+                      } else {
+                        Obj.Num(0)
                       }
                     }
-                    _ -> {
-                      x_36 = LeanRt.nat(0)
-                      x_36
-                    }
+                    _ -> Obj.Num(0)
                   }
                 }
-                _ -> {
-                  x_37 = LeanRt.nat(0)
-                  x_37
-                }
+                _ -> Obj.Num(0)
               }
             }
-            _ -> {
-              x_38 = LeanRt.nat(0)
-              x_38
-            }
+            _ -> Obj.Num(0)
           }
         }
-        _ -> {
-          x_39 = LeanRt.nat(0)
-          x_39
-        }
+        _ -> Obj.Num(0)
       }
     }
-    _ -> {
-      x_40 = LeanRt.nat(0)
-      x_40
-    }
+    _ -> Obj.Num(0)
   }
 }
 
 # CabiAsm.encodeSubImm64Bytes
 fn lean_CabiAsm_dencodeSubImm64Bytes(x_1: Obj, x_2: Obj, x_3: Obj) -> Obj {
-  x_4 = LeanRt.nat(8)
-  x_5 = LeanRt.nat_mod(x_2, x_4)
-  x_6 = LeanRt.nat(32)
-  x_7 = LeanRt.nat_mul(x_5, x_6)
-  x_8 = LeanRt.nat_add(x_7, x_1)
-  x_9 = LeanRt.nat(64)
-  x_10 = LeanRt.nat_mod(x_3, x_9)
-  x_11 = LeanRt.nat(4)
-  x_12 = LeanRt.nat_mul(x_10, x_11)
-  x_13 = LeanRt.nat(3)
-  x_14 = LeanRt.nat_shift_right(x_2, x_13)
-  x_15 = LeanRt.nat_add(x_12, x_14)
-  x_16 = LeanRt.nat(6)
-  x_17 = LeanRt.nat_shift_right(x_3, x_16)
-  x_18 = lean_CabiAsm_dencodeSubImm64Bytes_d_uclosed_u0()
-  x_19 = LeanRt.ctor(1, [x_17, x_18])
-  x_20 = LeanRt.ctor(1, [x_15, x_19])
-  x_21 = LeanRt.ctor(1, [x_8, x_20])
-  x_21
+  n_2 = LeanRt.unbox_nat(x_2)
+  n_3 = LeanRt.unbox_nat(x_3)
+  x_5 = Int64.bit_and(n_2, 7)
+  x_7 = LeanRt.i_shl(x_5, 5)
+  x_8 = LeanRt.i_add(x_7, LeanRt.unbox_nat(x_1))
+  x_10 = Int64.bit_and(n_3, 63)
+  x_12 = LeanRt.i_shl(x_10, 2)
+  x_14 = Int64.shift_right(n_2, 3)
+  x_15 = LeanRt.i_add(x_12, x_14)
+  x_17 = Int64.shift_right(n_3, 6)
+  x_19 = Obj.Ctor2(1, Obj.Num(x_17), LEAN_C_1)
+  x_20 = Obj.Ctor2(1, Obj.Num(x_15), x_19)
+  Obj.Ctor2(1, Obj.Num(x_8), x_20)
 }
 
 # CabiAsm.encodeSubImm64Bytes._closed_0
-fn lean_CabiAsm_dencodeSubImm64Bytes_d_uclosed_u0() -> Obj {
-  x_1 = LeanRt.nat(0)
-  x_2 = LeanRt.nat(209)
-  x_3 = LeanRt.ctor(1, [x_2, x_1])
-  x_3
-}
+const LEAN_C_1: Obj = Obj.Ctor2(1, Obj.Num(209), Obj.Num(0))
 
 # CabiAsm.decodeSubImm64Bytes
 fn lean_CabiAsm_ddecodeSubImm64Bytes(x_1: Obj) -> Obj {
-  LeanRt.tag(x_1) match {
-    1 -> {
-      x_2 = LeanRt.proj(x_1, 1)
-      LeanRt.tag(x_2) match {
-        1 -> {
-          x_3 = LeanRt.proj(x_2, 1)
-          LeanRt.tag(x_3) match {
-            1 -> {
-              x_4 = LeanRt.proj(x_3, 1)
-              LeanRt.tag(x_4) match {
-                1 -> {
-                  x_5 = LeanRt.proj(x_4, 1)
-                  LeanRt.tag(x_5) match {
-                    0 -> {
-                      x_6 = LeanRt.proj(x_1, 0)
-                      x_7 = LeanRt.proj(x_2, 0)
-                      x_8 = LeanRt.proj(x_3, 0)
-                      x_9 = LeanRt.proj(x_4, 0)
-                      x_10 = LeanRt.nat(256)
-                      x_11 = LeanRt.nat_dec_lt(x_6, x_10)
-                      LeanRt.tag(x_11) match {
-                        0 -> {
-                          x_12 = LeanRt.nat(0)
-                          x_12
-                        }
-                        1 -> {
-                          x_13 = LeanRt.nat_dec_lt(x_7, x_10)
-                          LeanRt.tag(x_13) match {
-                            0 -> {
-                              x_14 = LeanRt.nat(0)
-                              x_14
+  x_1 match {
+    Obj.Ctor2(1, f_1_0, x_2) -> {
+      x_2 match {
+        Obj.Ctor2(1, f_2_0, x_3) -> {
+          x_3 match {
+            Obj.Ctor2(1, f_3_0, x_4) -> {
+              x_4 match {
+                Obj.Ctor2(1, f_4_0, x_5) -> {
+                  x_5 match {
+                    Obj.Num(0) -> {
+                      if LeanRt.nat_lt_i(f_1_0, 256) {
+                        if LeanRt.nat_lt_i(f_2_0, 256) {
+                          if LeanRt.nat_lt_i(f_3_0, 64) {
+                            if LeanRt.nat_eq_i(f_4_0, 209) {
+                              x_22 = Int64.bit_and(LeanRt.unbox_nat(f_1_0), 31)
+                              x_24 = Int64.bit_and(LeanRt.unbox_nat(f_2_0), 3)
+                              x_26 = LeanRt.i_shl(x_24, 3)
+                              x_28 = Int64.shift_right(LeanRt.unbox_nat(f_1_0), 5)
+                              x_29 = LeanRt.i_add(x_26, x_28)
+                              x_30 = LeanRt.i_shl(LeanRt.unbox_nat(f_3_0), 6)
+                              x_32 = Int64.shift_right(LeanRt.unbox_nat(f_2_0), 2)
+                              x_33 = LeanRt.i_add(x_30, x_32)
+                              x_34 = Obj.Ctor3(0, Obj.Num(x_22), Obj.Num(x_29), Obj.Num(x_33))
+                              Obj.Ctor1(1, x_34)
+                            } else {
+                              Obj.Num(0)
                             }
-                            1 -> {
-                              x_15 = LeanRt.nat(64)
-                              x_16 = LeanRt.nat_dec_lt(x_8, x_15)
-                              LeanRt.tag(x_16) match {
-                                0 -> {
-                                  x_17 = LeanRt.nat(0)
-                                  x_17
-                                }
-                                1 -> {
-                                  x_18 = LeanRt.nat(209)
-                                  x_19 = LeanRt.nat_dec_eq(x_9, x_18)
-                                  LeanRt.tag(x_19) match {
-                                    0 -> {
-                                      x_20 = LeanRt.nat(0)
-                                      x_20
-                                    }
-                                    1 -> {
-                                      x_21 = LeanRt.nat(32)
-                                      x_22 = LeanRt.nat_mod(x_6, x_21)
-                                      x_23 = LeanRt.nat(4)
-                                      x_24 = LeanRt.nat_mod(x_7, x_23)
-                                      x_25 = LeanRt.nat(8)
-                                      x_26 = LeanRt.nat_mul(x_24, x_25)
-                                      x_27 = LeanRt.nat(5)
-                                      x_28 = LeanRt.nat_shift_right(x_6, x_27)
-                                      x_29 = LeanRt.nat_add(x_26, x_28)
-                                      x_30 = LeanRt.nat_mul(x_8, x_15)
-                                      x_31 = LeanRt.nat(2)
-                                      x_32 = LeanRt.nat_shift_right(x_7, x_31)
-                                      x_33 = LeanRt.nat_add(x_30, x_32)
-                                      x_34 = LeanRt.ctor(0, [x_22, x_29, x_33])
-                                      x_35 = LeanRt.ctor(1, [x_34])
-                                      x_35
-                                    }
-                                    _ -> LeanRt.unreachable()
-                                  }
-                                }
-                                _ -> LeanRt.unreachable()
-                              }
-                            }
-                            _ -> LeanRt.unreachable()
+                          } else {
+                            Obj.Num(0)
                           }
+                        } else {
+                          Obj.Num(0)
                         }
-                        _ -> LeanRt.unreachable()
+                      } else {
+                        Obj.Num(0)
                       }
                     }
-                    _ -> {
-                      x_36 = LeanRt.nat(0)
-                      x_36
-                    }
+                    _ -> Obj.Num(0)
                   }
                 }
-                _ -> {
-                  x_37 = LeanRt.nat(0)
-                  x_37
-                }
+                _ -> Obj.Num(0)
               }
             }
-            _ -> {
-              x_38 = LeanRt.nat(0)
-              x_38
-            }
+            _ -> Obj.Num(0)
           }
         }
-        _ -> {
-          x_39 = LeanRt.nat(0)
-          x_39
-        }
+        _ -> Obj.Num(0)
       }
     }
-    _ -> {
-      x_40 = LeanRt.nat(0)
-      x_40
-    }
+    _ -> Obj.Num(0)
   }
 }
 
 # CabiAsm.encodeMovz64Bytes
 fn lean_CabiAsm_dencodeMovz64Bytes(x_1: Obj, x_2: Obj, x_3: Obj) -> Obj {
-  x_4 = LeanRt.nat(8)
-  x_5 = LeanRt.nat_mod(x_2, x_4)
-  x_6 = LeanRt.nat(32)
-  x_7 = LeanRt.nat_mul(x_5, x_6)
-  x_8 = LeanRt.nat_add(x_7, x_1)
-  x_9 = LeanRt.nat(3)
-  x_10 = LeanRt.nat_shift_right(x_2, x_9)
-  x_11 = LeanRt.nat(256)
-  x_12 = LeanRt.nat_mod(x_10, x_11)
-  x_13 = LeanRt.nat(128)
-  x_14 = LeanRt.nat_mul(x_3, x_6)
-  x_15 = LeanRt.nat_add(x_13, x_14)
-  x_16 = LeanRt.nat(11)
-  x_17 = LeanRt.nat_shift_right(x_2, x_16)
-  x_18 = LeanRt.nat_add(x_15, x_17)
-  x_19 = lean_CabiAsm_dencodeMovz64Bytes_d_uclosed_u0()
-  x_20 = LeanRt.ctor(1, [x_18, x_19])
-  x_21 = LeanRt.ctor(1, [x_12, x_20])
-  x_22 = LeanRt.ctor(1, [x_8, x_21])
-  x_22
+  n_2 = LeanRt.unbox_nat(x_2)
+  x_5 = Int64.bit_and(n_2, 7)
+  x_7 = LeanRt.i_shl(x_5, 5)
+  x_8 = LeanRt.i_add(x_7, LeanRt.unbox_nat(x_1))
+  x_10 = Int64.shift_right(n_2, 3)
+  x_12 = Int64.bit_and(x_10, 255)
+  x_14 = LeanRt.i_shl(LeanRt.unbox_nat(x_3), 5)
+  x_15 = LeanRt.i_add(128, x_14)
+  x_17 = Int64.shift_right(n_2, 11)
+  x_18 = LeanRt.i_add(x_15, x_17)
+  x_20 = Obj.Ctor2(1, Obj.Num(x_18), LEAN_C_2)
+  x_21 = Obj.Ctor2(1, Obj.Num(x_12), x_20)
+  Obj.Ctor2(1, Obj.Num(x_8), x_21)
 }
 
 # CabiAsm.encodeMovz64Bytes._closed_0
-fn lean_CabiAsm_dencodeMovz64Bytes_d_uclosed_u0() -> Obj {
-  x_1 = LeanRt.nat(0)
-  x_2 = LeanRt.nat(210)
-  x_3 = LeanRt.ctor(1, [x_2, x_1])
-  x_3
-}
+const LEAN_C_2: Obj = Obj.Ctor2(1, Obj.Num(210), Obj.Num(0))
 
 # CabiAsm.decodeMovz64Bytes
 fn lean_CabiAsm_ddecodeMovz64Bytes(x_1: Obj) -> Obj {
-  LeanRt.tag(x_1) match {
-    1 -> {
-      x_2 = LeanRt.proj(x_1, 1)
-      LeanRt.tag(x_2) match {
-        1 -> {
-          x_3 = LeanRt.proj(x_2, 1)
-          LeanRt.tag(x_3) match {
-            1 -> {
-              x_4 = LeanRt.proj(x_3, 1)
-              LeanRt.tag(x_4) match {
-                1 -> {
-                  x_5 = LeanRt.proj(x_4, 1)
-                  LeanRt.tag(x_5) match {
-                    0 -> {
-                      x_6 = LeanRt.proj(x_1, 0)
-                      x_7 = LeanRt.proj(x_2, 0)
-                      x_8 = LeanRt.proj(x_3, 0)
-                      x_9 = LeanRt.proj(x_4, 0)
-                      x_10 = LeanRt.nat(256)
-                      x_11 = LeanRt.nat_dec_lt(x_6, x_10)
-                      LeanRt.tag(x_11) match {
-                        0 -> {
-                          x_12 = LeanRt.nat(0)
-                          x_12
-                        }
-                        1 -> {
-                          x_13 = LeanRt.nat_dec_lt(x_7, x_10)
-                          LeanRt.tag(x_13) match {
-                            0 -> {
-                              x_14 = LeanRt.nat(0)
-                              x_14
-                            }
-                            1 -> {
-                              x_15 = LeanRt.nat(128)
-                              x_16 = LeanRt.nat_dec_le(x_15, x_8)
-                              LeanRt.tag(x_16) match {
-                                0 -> {
-                                  x_17 = LeanRt.nat(0)
-                                  x_17
-                                }
-                                1 -> {
-                                  x_18 = LeanRt.nat_dec_lt(x_8, x_10)
-                                  LeanRt.tag(x_18) match {
-                                    0 -> {
-                                      x_19 = LeanRt.nat(0)
-                                      x_19
-                                    }
-                                    1 -> {
-                                      x_20 = LeanRt.nat(210)
-                                      x_21 = LeanRt.nat_dec_eq(x_9, x_20)
-                                      LeanRt.tag(x_21) match {
-                                        0 -> {
-                                          x_22 = LeanRt.nat(0)
-                                          x_22
-                                        }
-                                        1 -> {
-                                          x_23 = LeanRt.nat(32)
-                                          x_24 = LeanRt.nat_mod(x_6, x_23)
-                                          x_25 = LeanRt.nat_sub(x_8, x_15)
-                                          x_26 = LeanRt.nat_mod(x_25, x_23)
-                                          x_27 = LeanRt.nat(2048)
-                                          x_28 = LeanRt.nat_mul(x_26, x_27)
-                                          x_29 = LeanRt.nat(8)
-                                          x_30 = LeanRt.nat_mul(x_7, x_29)
-                                          x_31 = LeanRt.nat_add(x_28, x_30)
-                                          x_32 = LeanRt.nat(5)
-                                          x_33 = LeanRt.nat_shift_right(x_6, x_32)
-                                          x_34 = LeanRt.nat_add(x_31, x_33)
-                                          x_35 = LeanRt.nat_shift_right(x_25, x_32)
-                                          x_36 = LeanRt.ctor(0, [x_24, x_34, x_35])
-                                          x_37 = LeanRt.ctor(1, [x_36])
-                                          x_37
-                                        }
-                                        _ -> LeanRt.unreachable()
-                                      }
-                                    }
-                                    _ -> LeanRt.unreachable()
-                                  }
-                                }
-                                _ -> LeanRt.unreachable()
+  x_1 match {
+    Obj.Ctor2(1, f_1_0, x_2) -> {
+      x_2 match {
+        Obj.Ctor2(1, f_2_0, x_3) -> {
+          x_3 match {
+            Obj.Ctor2(1, f_3_0, x_4) -> {
+              x_4 match {
+                Obj.Ctor2(1, f_4_0, x_5) -> {
+                  x_5 match {
+                    Obj.Num(0) -> {
+                      if LeanRt.nat_lt_i(f_1_0, 256) {
+                        if LeanRt.nat_lt_i(f_2_0, 256) {
+                          if LeanRt.nat_ge_i(f_3_0, 128) {
+                            if LeanRt.nat_lt_i(f_3_0, 256) {
+                              if LeanRt.nat_eq_i(f_4_0, 210) {
+                                x_24 = Int64.bit_and(LeanRt.unbox_nat(f_1_0), 31)
+                                x_25 = LeanRt.i_sub(LeanRt.unbox_nat(f_3_0), 128)
+                                x_26 = Int64.bit_and(x_25, 31)
+                                x_28 = LeanRt.i_shl(x_26, 11)
+                                x_30 = LeanRt.i_shl(LeanRt.unbox_nat(f_2_0), 3)
+                                x_31 = LeanRt.i_add(x_28, x_30)
+                                x_33 = Int64.shift_right(LeanRt.unbox_nat(f_1_0), 5)
+                                x_34 = LeanRt.i_add(x_31, x_33)
+                                x_35 = Int64.shift_right(x_25, 5)
+                                x_36 = Obj.Ctor3(0, Obj.Num(x_24), Obj.Num(x_34), Obj.Num(x_35))
+                                Obj.Ctor1(1, x_36)
+                              } else {
+                                Obj.Num(0)
                               }
+                            } else {
+                              Obj.Num(0)
                             }
-                            _ -> LeanRt.unreachable()
+                          } else {
+                            Obj.Num(0)
                           }
+                        } else {
+                          Obj.Num(0)
                         }
-                        _ -> LeanRt.unreachable()
+                      } else {
+                        Obj.Num(0)
                       }
                     }
-                    _ -> {
-                      x_38 = LeanRt.nat(0)
-                      x_38
-                    }
+                    _ -> Obj.Num(0)
                   }
                 }
-                _ -> {
-                  x_39 = LeanRt.nat(0)
-                  x_39
-                }
+                _ -> Obj.Num(0)
               }
             }
-            _ -> {
-              x_40 = LeanRt.nat(0)
-              x_40
-            }
+            _ -> Obj.Num(0)
           }
         }
-        _ -> {
-          x_41 = LeanRt.nat(0)
-          x_41
-        }
+        _ -> Obj.Num(0)
       }
     }
-    _ -> {
-      x_42 = LeanRt.nat(0)
-      x_42
-    }
+    _ -> Obj.Num(0)
   }
 }
