@@ -1,0 +1,83 @@
+# Differential tests cross-checking `Cabi.Layout` and `Cabi.Asm` directly against
+# the Lean 4 proved oracle extracted via `Allianaab2m/leanfran-emela` (`LeanOracle`).
+
+import Asm.{a64_code_sp_vs_xzr, a64_encode_add_sp, a64_encode_movz, a64_encode_sub_sp}
+import Layout.{align_up}
+import LeanOracle
+import LeanOracle.{AddImmFields, MovzFields}
+
+fn word_to_le_bytes(w: Int) -> List[Int] {
+  [
+    Int.bit_and(w, 255),
+    Int.bit_and(Int.shift_right_unsigned(w, 8), 255),
+    Int.bit_and(Int.shift_right_unsigned(w, 16), 255),
+    Int.shift_right_unsigned(w, 24),
+  ]
+}
+
+@test
+fn layout_align_up_matches_lean_oracle() {
+  aligns = [1, 2, 4, 8, 16, 32, 64, 4096]
+  offsets = [0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 63, 64, 100, 4095, 4096, 4097, 65535]
+  List.each(aligns, |a| {
+    List.each(offsets, |n| {
+      got = align_up(n, a)
+      expected = LeanOracle.align_up(n, a)
+      assert got == expected
+      assert LeanOracle.align_up(got, a) == got
+      assert got >= n
+      assert got < n + a
+      assert got % a == 0
+    })
+  })
+  List.each(offsets, |n| {
+    assert align_up(n, 16) == LeanOracle.frame_size16(n)
+  })
+}
+
+@test
+fn aarch64_add_and_sub_sp_match_lean_oracle() {
+  # Exhaustively verify every 16-byte aligned SP adjustment in 16..=4080.
+  List.each(List.range(1, 256), |k| {
+    bytes = k * 16
+    add_le = word_to_le_bytes(a64_encode_add_sp(bytes))
+    sub_le = word_to_le_bytes(a64_encode_sub_sp(bytes))
+    assert add_le == LeanOracle.encode_add_imm64_bytes(31, 31, bytes)
+    assert sub_le == LeanOracle.encode_sub_imm64_bytes(31, 31, bytes)
+    assert LeanOracle.decode_add_imm64_bytes(add_le) == Some(AddImmFields.Fields(31, 31, bytes))
+    assert LeanOracle.decode_sub_imm64_bytes(sub_le) == Some(AddImmFields.Fields(31, 31, bytes))
+    assert LeanOracle.decode_sub_imm64_bytes(add_le) == None
+    assert LeanOracle.decode_add_imm64_bytes(sub_le) == None
+  })
+}
+
+@test
+fn aarch64_sp_vs_xzr_matches_lean_oracle() {
+  List.each(List.range(0, 31), |rd| {
+    sp_le = word_to_le_bytes(a64_code_sp_vs_xzr(True, rd))
+    xzr_le = word_to_le_bytes(a64_code_sp_vs_xzr(False, rd))
+    assert sp_le == LeanOracle.encode_add_imm64_bytes(rd, 31, 0)
+    assert LeanOracle.decode_add_imm64_bytes(sp_le) == Some(AddImmFields.Fields(rd, 31, 0))
+    # ORR Xd, XZR, XZR must never alias ADD or SUB encodings.
+    assert LeanOracle.decode_add_imm64_bytes(xzr_le) == None
+    assert LeanOracle.decode_sub_imm64_bytes(xzr_le) == None
+  })
+}
+
+@test
+fn aarch64_movz_matches_lean_oracle() {
+  rds = [0, 1, 7, 15, 16, 19, 29, 30]
+  hws = [0, 1, 2, 3]
+  imms = [0, 1, 7, 8, 255, 256, 2047, 2048, 0x1234, 0xABCD, 0xFFFF]
+  List.each(rds, |rd| {
+    List.each(hws, |hw| {
+      List.each(imms, |imm16| {
+        le = word_to_le_bytes(a64_encode_movz(rd, imm16, hw))
+        assert le == LeanOracle.encode_movz64_bytes(rd, imm16, hw)
+        assert LeanOracle.decode_movz64_bytes(le) == Some(MovzFields.Fields(rd, imm16, hw))
+        assert LeanOracle.decode_add_imm64_bytes(le) == None
+        assert LeanOracle.decode_sub_imm64_bytes(le) == None
+      })
+    })
+  })
+}

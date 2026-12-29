@@ -33,6 +33,7 @@ TEST_MODULES = [
     "LinkerTest",
     "EglTest",
     "AdversarialFailureModesTest",
+    "LeanOracleTest",
 ]
 
 GPU_PROBES = [
@@ -116,9 +117,12 @@ def find_emela() -> str:
     found = shutil.which("emela")
     if found:
         return found
-    fallback = "/Users/nyanziba/work/emela-asm-m2/target/debug/emela"
-    if pathlib.Path(fallback).exists():
-        return fallback
+    for fallback in (
+        "/Users/nyanziba/work/emela-target-asm/target/debug/emela",
+        "/Users/nyanziba/work/emela-asm-m2/target/debug/emela",
+    ):
+        if pathlib.Path(fallback).exists():
+            return fallback
     raise SystemExit("emela compiler not found (set EMELA env var or add emela to PATH)")
 
 
