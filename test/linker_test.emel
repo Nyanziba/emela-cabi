@@ -1,4 +1,4 @@
-import Asm.{bytes_of, read_u32_le, u32}
+import Asm.{bytes_of, read_u32_le, u32, read_u16_le, u32s_le}
 import Digest.{digest}
 import Linker.{
   Dll,
@@ -155,4 +155,179 @@ fn linker_rejects_broken_inputs_and_terminates_chained_fixups() {
   e_pe = Some(verify_pe32_invariants(bad_pe)) escape { LinkerError("PE_BAD_SIG", _) -> None }
   assert e_pe == None
   assert read_u32_le(bytes_of([0xCF, 0xFA, 0xED, 0xFE]), 0) == u32(0xFEED, 0xFACF)
+}
+
+@test
+fn pe32_plus_import_tables_keep_dll_boundaries() {
+  pe = emit_pe32_plus(bytes_of([0xC3]), 0, [Dll("A.dll", ["foo", "bar"]), Dll("B.dll", ["baz"])])
+  # PE/COFF: signature, 20-byte COFF header, PE32+ optional header.
+  coff = read_u32_le(pe, 0x3C) + 4
+  assert read_u16_le(pe, coff) == 0x8664
+  assert read_u16_le(pe, coff + 2) == 3
+  assert read_u16_le(pe, coff + 16) == 240
+  opt = coff + 20
+  assert read_u32_le(pe, opt + 32) == 4096
+  assert read_u32_le(pe, opt + 36) == 512
+  sections = opt + 240
+  List.each([sections, sections + 40], |s| {
+    # Linked images have no COFF relocations or line numbers.
+    assert read_u32_le(pe, s + 24) == 0
+    assert read_u32_le(pe, s + 28) == 0
+    assert read_u32_le(pe, s + 32) == 0
+  })
+  rdata = sections + 40
+  rva = read_u32_le(pe, rdata + 12)
+  raw = read_u32_le(pe, rdata + 20)
+  dd = opt + 112
+  # Import directory (1) and IAT (12). Each DLL ends with a null thunk.
+  assert read_u32_le(pe, dd + 12) == 60
+  assert read_u32_le(pe, dd + 96) == rva
+  assert read_u32_le(pe, dd + 100) == 40
+  desc = raw + read_u32_le(pe, dd + 8) - rva
+  List.each([0, 1], |i| {
+    d = desc + 20 * i
+    assert read_u32_le(pe, d + 4) == 0
+    assert read_u32_le(pe, d + 8) == 0
+    assert read_u32_le(pe, d + 16) == rva + 24 * i
+    lookup = raw + read_u32_le(pe, d) - rva
+    slot = raw + 24 * i
+    size = if i == 0 { 24 } else { 16 }
+    assert Bytes.to_hex(Bytes.slice(pe, lookup, lookup + size))
+      == Bytes.to_hex(Bytes.slice(pe, slot, slot + size))
+    assert Bytes.to_hex(Bytes.slice(pe, slot + size - 8, slot + size)) == "0000000000000000"
+  })
+  # Each IMAGE_IMPORT_BY_NAME begins with a two-byte hint.
+  names = List.map([0, 8, 24], |off| {
+    start = raw + read_u32_le(pe, raw + off) - rva + 2
+    Bytes.to_hex(Bytes.slice(pe, start, start + 4))
+  })
+  assert names == ["666f6f00", "62617200", "62617a00"]
+}
+
+@test
+fn elf64_aarch64_stubs_load_their_own_relocation_slots() {
+  elf = emit_elf64_dynamic(
+    True,
+    "/lib/ld-linux-aarch64.so.1",
+    ["libc.so.6"],
+    ["puts", "exit"],
+    bytes_of([0xC0, 3, 0x5F, 0xD6]),
+    Bytes.empty(),
+    0,
+  )
+  # ELF64 program headers. Resolve virtual addresses through the first PT_LOAD.
+  ph = read_u32_le(elf, 32)
+  assert read_u16_le(elf, 54) == 56
+  load = ph + 2 * 56
+  assert read_u32_le(elf, load) == 1
+  base = read_u32_le(elf, load + 16)
+  assert base % 65536 == 0
+  dynamic = ph + 4 * 56
+  assert read_u32_le(elf, dynamic) == 2
+  dyn = read_u32_le(elf, dynamic + 8)
+  assert read_u32_le(elf, dyn) == 1
+  assert read_u32_le(elf, dyn + 8) == 1
+  assert read_u32_le(elf, dyn + 16) == 4
+  hash = read_u32_le(elf, dyn + 24) - base
+  assert read_u32_le(elf, hash + 4) == 3
+  assert read_u32_le(elf, dyn + 32) == 5
+  strings = read_u32_le(elf, dyn + 40) - base
+  assert Bytes.to_hex(Bytes.slice(elf, strings, strings + 11)) == "006c6962632e736f2e3600"
+  assert read_u32_le(elf, dyn + 96) == 7
+  rela = read_u32_le(elf, dyn + 104) - base
+  entry = read_u32_le(elf, 24) - base
+  List.each([0, 1], |i| {
+    # Elf64_Rela for R_AARCH64_GLOB_DAT, then ADRP/LDR/BR x16.
+    r = rela + 24 * i
+    slot = read_u32_le(elf, r)
+    assert read_u32_le(elf, r + 8) == 1025
+    assert read_u32_le(elf, r + 12) == i + 1
+    assert slot == read_u32_le(elf, rela) + 8 * i
+    stub = entry + 4 + i * 12
+    # The entry is on page 1 and the writable segment starts on page 16.
+    assert slot / 4096 == base / 4096 + 16
+    assert stub / 4096 == 1
+    assert read_u32_le(elf, stub) == u32(0xF000, 0x0070)
+    assert read_u32_le(elf, stub + 4) == u32(0xF940, 0x0210) + (slot % 4096) / 8 * 1024
+    assert read_u32_le(elf, stub + 8) == u32(0xD61F, 0x0200)
+  })
+}
+
+fn replace_word(image: Bytes, pos: Int, value: Int) -> Bytes {
+  Bytes.concat(
+    [Bytes.slice(image, 0, pos), u32s_le([value]), Bytes.slice(image, pos + 4, Bytes.size(image))],
+  )
+}
+
+@test
+fn pe_directory_end_is_exclusive() {
+  pe = emit_pe32_plus(bytes_of([0xC3]), 0, [Dll("A.dll", ["foo"])])
+  opt = read_u32_le(pe, 0x3C) + 24
+  image_size = read_u32_le(pe, opt + 56)
+  List.each([1, 5, 12], |index| {
+    dir = opt + 112 + 8 * index
+    size = read_u32_le(pe, dir + 4)
+    last = image_size - size
+    verify_pe32_invariants(replace_word(pe, dir, last))
+    past = Some(verify_pe32_invariants(replace_word(pe, dir, last + 1))) escape {
+      LinkerError("PE_DD_OOB", _) -> None
+    }
+    missing = Some(verify_pe32_invariants(replace_word(pe, dir + 4, 0))) escape {
+      LinkerError("PE_BAD_DD", _) -> None
+    }
+    assert past == None
+    assert missing == None
+  })
+  short = Bytes.slice(pe, 0, Bytes.size(pe) - 1)
+  truncated = Some(verify_pe32_invariants(short)) escape {
+    LinkerError("PE_FILE_SHORT", _) -> None
+  }
+  assert truncated == None
+}
+
+@test
+fn macho_load_commands_cover_header_and_import_slots() {
+  # mach_header_64 is followed by ncmds commands occupying sizeofcmds bytes.
+  # Exercise an LC_RPATH whose terminating NUL crosses an 8-byte boundary.
+  image = emit_macho_dynamic(
+    False,
+    bytes_of([0xC3]),
+    Bytes.encode_utf8("data"),
+    0,
+    "probe",
+    [Dylib("@rpath/libexample.dylib", ["first", "second", "third"])],
+    ["@loader_path"],
+  )
+  count = read_u32_le(image, 16)
+  end = 32 + read_u32_le(image, 20)
+  last = List.fold(List.range(0, count), 32, |pos, i| {
+    tag = read_u32_le(image, pos)
+    size = read_u32_le(image, pos + 4)
+    assert size >= 8 && size % 8 == 0
+    assert pos + size <= end
+    if i < 4 {
+      assert tag == 0x19
+      assert size == 72 + 80 * read_u32_le(image, pos + 64)
+    }
+    if i == 0 {
+      # __PAGEZERO has no file content or access permissions.
+      assert read_u32_le(image, pos + 48) == 0
+      assert read_u32_le(image, pos + 56) == 0
+      assert read_u32_le(image, pos + 60) == 0
+    }
+    if i == 2 {
+      # The first section of __DATA_CONST holds one 64-bit slot per import.
+      assert read_u32_le(image, pos + 72 + 40) == 3 * 8
+    }
+    if i == count - 2 {
+      assert tag == u32(0x8000, 0x001C)
+      assert size == 32
+    }
+    if i == count - 1 {
+      assert tag == 0x1D
+      assert read_u32_le(image, pos + 8) + read_u32_le(image, pos + 12) == Bytes.size(image)
+    }
+    pos + size
+  })
+  assert last == end
 }
