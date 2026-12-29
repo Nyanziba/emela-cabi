@@ -29,6 +29,22 @@ import Asm.{
   x64_new,
   x64_ret,
   Rsp,
+  Reg10,
+  Reg9,
+  a64_add_sp_imm,
+  a64_bind,
+  a64_bl_stub,
+  a64_cbz32,
+  a64_cmp32_reg,
+  a64_encode_fmov_s_from_w,
+  a64_encode_movz,
+  a64_label,
+  a64_ldr32,
+  x64_call_iat,
+  x64_check_disp32,
+  x64_mov_rr32,
+  x64_movq_xmm_r64,
+  x64_push,
 }
 import Std.Bytes.{Bytes}
 
@@ -103,4 +119,74 @@ fn x86_64_frame_align_al_and_sib_guards() {
   (t_mr, _) = x64_finish(b_mr, 0)
   assert byte_at(t_mr, 3) == 0x24
   assert byte_at(t_mr, 4) == 0x20
+}
+
+# Instruction bytes independently assembled with clang -cc1as -show-encoding.
+@test
+fn aarch64_register_and_scaled_offset_limits() {
+  assert a64_encode_movz(30, 0xABCD, 3) == u32(0xD2F5, 0x79BE)
+  assert a64_encode_fmov_s_from_w(31, 30) == 0x1E2703DF
+  assert a64_encode_str64(30, 31, 0) == u32(0xF900, 0x03FE)
+  assert a64_encode_ldr64(30, 31, 32760) == u32(0xF97F, 0xFFFE)
+  bad_rt = Some(a64_encode_ldr64(32, 31, 0)) escape { AsmError("A64_BAD_REG", _) -> None }
+  bad_rn = Some(a64_encode_ldr64(0, 32, 0)) escape { AsmError("A64_BAD_REG", _) -> None }
+  bad_off = Some(a64_encode_str64(1, 2, 7)) escape { AsmError("A64_STR64_OFF", _) -> None }
+  assert bad_rt == None
+  assert bad_rn == None
+  assert bad_off == None
+}
+
+@test
+fn aarch64_branch_offsets_use_instruction_pc() {
+  # cbz at 16 targets ret at 24. bl at 20 targets stub 1 at 28 + 12.
+  (b, done) = a64_label(a64_new())
+  code = b
+    |> a64_mov(Gp(0), Gp(30))
+    |> a64_add_sp_imm(Gp(9), 4095)
+    |> a64_ldr32(3, Gp(9), 12)
+    |> a64_cmp32_reg(0, 30)
+    |> a64_cbz32(3, done)
+    |> a64_bl_stub(1)
+    |> a64_bind(done)
+    |> a64_ret()
+  (text, _) = a64_finish(code, 2)
+  assert Bytes.to_hex(text) == "e0031eaae9ff3f91230d40b91f001e6b4300003405000094c0035fd6"
+}
+
+@test
+fn x64_rex_sib_and_rip_relative_import() {
+  # push rax / push r8 / mov r8d,edi / movq xmm15,r8 / mov [r10+r9],r8b
+  # call [rip+0x1220] ends at RVA 0x1015.
+  code = x64_new()
+    |> x64_push(Rax)
+    |> x64_push(Reg8)
+    |> x64_mov_rr32(Reg8, Rdi)
+    |> x64_movq_xmm_r64(15, Reg8)
+    |> x64_mov_m8_idx_r(Reg10, Reg9, Reg8)
+    |> x64_call_iat(0x1000, 0x2235)
+  (text, _) = x64_finish(code, 0)
+  assert Bytes.to_hex(text) == "5041504189f8664d0f6ef84788040aff1520120000"
+  assert x64_check_disp32(0x1015, 0x1000) == -21
+}
+
+@test
+fn aarch64_unsigned_offset_fields_round_trip() {
+  # Decode the Arm Load/store register (unsigned immediate) fields.
+  List.each(List.range(0, 32), |rt| {
+    rn = 31 - rt
+    List.each([0, 8, 16, 2048, 32752, 32760], |off| {
+      load = a64_encode_ldr64(rt, rn, off)
+      store = a64_encode_str64(rt, rn, off)
+      assert Int.bit_xor(load, store) == 0x00400000
+      assert Int.bit_and(load, 31) == rt
+      assert Int.bit_and(Int.shift_right_unsigned(load, 5), 31) == rn
+      assert Int.bit_and(Int.shift_right_unsigned(load, 10), 4095) * 8 == off
+    })
+  })
+  List.each([-8, -1, 1, 7, 32761, 32768], |off| {
+    load = Some(a64_encode_ldr64(0, 31, off)) escape { AsmError("A64_LDR64_OFF", _) -> None }
+    store = Some(a64_encode_str64(0, 31, off)) escape { AsmError("A64_STR64_OFF", _) -> None }
+    assert load == None
+    assert store == None
+  })
 }
