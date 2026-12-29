@@ -1,0 +1,191 @@
+import Callconv.{
+  AbiViolation,
+  Fpr,
+  FprSeq,
+  Gpr,
+  Indirect,
+  RetIndirect,
+  Stack,
+  Win64Dual,
+  check_async_buffer_pinned,
+  check_c_string_safe,
+  check_callee_saved_and_reserved,
+  check_float_width,
+  check_indirect_return,
+  check_narrow_int_promotion,
+  check_red_zone,
+  check_stack_alignment,
+  check_stdio_flushed_before_raw_fd,
+  check_struct_passing,
+  check_unwind_boundary,
+  check_vararg_site,
+  check_win64_shadow_space,
+  plan_call,
+}
+import Layout.{CBool, CType, CField, CStruct, Cf32, Cf64, Ci16, Ci32, Ci8, Cu64, Cu8, Ptr}
+import Target.{LinuxAarch64, LinuxX64, MacOsArm64, MacOsX64, WindowsX64}
+
+@test
+fn darwin_vs_linux_arm64_varargs_and_subword_packing() {
+  # Variadic: Darwin arm64 spills ALL varargs to stack; Linux arm64 uses registers.
+  dp = plan_call(MacOsArm64, [Ptr, Cu64, Ptr], [Ci32, Ci32], Some(Ci32))
+  assert dp.arg_locs == [Gpr(0), Gpr(1), Gpr(2), Stack(0), Stack(8)]
+  assert dp.outgoing_stack_bytes == 16
+
+  lp = plan_call(LinuxAarch64, [Ptr, Cu64, Ptr], [Ci32, Ci32], Some(Ci32))
+  assert lp.arg_locs == [Gpr(0), Gpr(1), Gpr(2), Gpr(3), Gpr(4)]
+  assert lp.outgoing_stack_bytes == 0
+
+  # Non-variadic sub-word stack packing after x0..x7:
+  # Darwin arm64 packs Ci8(0), Ci16(2), Ci8(4); Linux arm64 uses 8-byte slots (0, 8, 16).
+  base = [Ci32, Ci32, Ci32, Ci32, Ci32, Ci32, Ci32, Ci32]
+  dpack = plan_call(MacOsArm64, List.append(base, [Ci8, Ci16, Ci8]), [], None)
+  assert List.drop(dpack.arg_locs, 8) == [Stack(0), Stack(2), Stack(4)]
+
+  lpack = plan_call(LinuxAarch64, List.append(base, [Ci8, Ci16, Ci8]), [], None)
+  assert List.drop(lpack.arg_locs, 8) == [Stack(0), Stack(8), Stack(16)]
+}
+
+@test
+fn win64_shadow_space_dual_slot_and_sret_shift() {
+  # Win64 variadic float in slot 3 gets Win64Dual(3, 3); 5th arg starts at Stack(32)!
+  p = plan_call(WindowsX64, [Ptr, Cu64, Ptr], [Cf64, Ci32], Some(Ci32))
+  assert p.shadow_space == 32
+  assert p.arg_locs == [Gpr(0), Gpr(1), Gpr(2), Win64Dual(3, 3), Stack(32)]
+  assert p.outgoing_stack_bytes == 48
+
+  # Win64 indirect return consumes rcx (slot 0), shifting fixed arg0 to slot 1 (rdx)!
+  vec3 = CStruct([CField("x", Cf32), CField("y", Cf32), CField("z", Cf32)])
+  rp = plan_call(WindowsX64, [Ptr, Ci32], [], Some(vec3))
+  assert rp.has_sret
+  assert rp.sret_reg == "rcx"
+  assert rp.ret_loc == RetIndirect("rcx")
+  assert rp.arg_locs == [Gpr(1), Gpr(2)]
+}
+
+@test
+fn sysv_vararg_al_and_arm64_x8_sret() {
+  sp = plan_call(LinuxX64, [Ptr, Cu64, Ptr], [Cf64, Cf64], Some(Ci32))
+  assert sp.al_xmm_count == 2
+  assert sp.arg_locs == [Gpr(0), Gpr(1), Gpr(2), Fpr(0), Fpr(1)]
+
+  mtl_size = CStruct([CField("w", Cu64), CField("h", Cu64), CField("d", Cu64)])
+  mp = plan_call(MacOsArm64, [Ptr, Ptr], [], Some(mtl_size))
+  assert mp.has_sret
+  assert mp.sret_reg == "x8"
+  assert mp.arg_locs == [Gpr(0), Gpr(1)]
+
+  # On AArch64, HFA vec4 fits in v0..v3 without indirect return!
+  vec4 = CStruct([CField("x", Cf32), CField("y", Cf32), CField("z", Cf32), CField("w", Cf32)])
+  vp = plan_call(MacOsArm64, [vec4], [], None)
+  assert vp.arg_locs == [FprSeq(0, 4)]
+
+  # On SysV x64, 24B struct uses indirect rdi and shifts arg0 to rsi!
+  xs = plan_call(MacOsX64, [Ptr], [], Some(mtl_size))
+  assert xs.has_sret
+  assert xs.sret_reg == "rdi"
+  assert xs.arg_locs == [Gpr(1)]
+
+  # On Win64, 12B vec3 must be passed indirectly!
+  wp = plan_call(WindowsX64, [vec3_ty()], [], None)
+  assert wp.arg_locs == [Indirect(0)]
+}
+
+fn vec3_ty() -> CType {
+  CStruct([CField("x", Cf32), CField("y", Cf32), CField("z", Cf32)])
+}
+
+@test
+fn core_callconv_guards_reject_violations() {
+  e_sp = Some(check_stack_alignment(MacOsArm64, 8)) escape {
+    AbiViolation("STACK_ALIGN_16", _) -> None
+  }
+  assert e_sp == None
+
+  e_sh = Some(check_win64_shadow_space(WindowsX64, 16, 32)) escape {
+    AbiViolation("WIN64_SHADOW_SPACE", _) -> None
+  }
+  assert e_sh == None
+
+  e_a5 = Some(check_win64_shadow_space(WindowsX64, 32, 0)) escape {
+    AbiViolation("WIN64_ARG5_OFFSET", _) -> None
+  }
+  assert e_a5 == None
+
+  e_al = Some(check_vararg_site(LinuxX64, True, 0, 1, False, True)) escape {
+    AbiViolation("SYSV_VARARG_AL", _) -> None
+  }
+  assert e_al == None
+
+  e_dv = Some(check_vararg_site(MacOsArm64, True, 0, 0, True, True)) escape {
+    AbiViolation("DARWIN_ARM64_VARARG_IN_REG", _) -> None
+  }
+  assert e_dv == None
+
+  e_fw = Some(check_float_width(Cf32, Cf64)) escape {
+    AbiViolation("FLOAT_WIDTH_F64_TO_F32", _) -> None
+  }
+  assert e_fw == None
+
+  mtl_size = CStruct([CField("w", Cu64), CField("h", Cu64), CField("d", Cu64)])
+  mp = plan_call(MacOsArm64, [Ptr, Ptr], [], Some(mtl_size))
+  e_sr = Some(check_indirect_return(mp, False)) escape {
+    AbiViolation("SRET_PTR_MISSING", _) -> None
+  }
+  assert e_sr == None
+
+  e_st = Some(
+    check_struct_passing(
+      WindowsX64,
+      CStruct([CField("a", Cu8), CField("b", Cu8), CField("c", Cu8)]),
+      True,
+    ),
+  ) escape {
+    AbiViolation("WIN64_STRUCT_BY_VAL", _) -> None
+  }
+  assert e_st == None
+
+  e_rz = Some(check_red_zone(WindowsX64, True, True)) escape {
+    AbiViolation("RED_ZONE_UNAVAILABLE", _) -> None
+  }
+  assert e_rz == None
+
+  e_cs = Some(check_callee_saved_and_reserved(MacOsArm64, [18], [], True)) escape {
+    AbiViolation("DARWIN_X18_CLOBBERED", _) -> None
+  }
+  assert e_cs == None
+
+  e_bool = Some(check_narrow_int_promotion(CBool, 2, True)) escape {
+    AbiViolation("BOOL_UNNORMALIZED", _) -> None
+  }
+  assert e_bool == None
+
+  e_nul = Some(check_c_string_safe("abc\u{0000}def")) escape {
+    AbiViolation("CSTR_EMBEDDED_NUL", _) -> None
+  }
+  assert e_nul == None
+
+  e_pin = Some(check_async_buffer_pinned(True, False)) escape {
+    AbiViolation("ASYNC_RC_UAF", _) -> None
+  }
+  assert e_pin == None
+
+  e_lj = Some(check_unwind_boundary(True, True)) escape {
+    AbiViolation("LONGJMP_SKIPS_RELEASE", _) -> None
+  }
+  assert e_lj == None
+
+  e_fl = Some(check_stdio_flushed_before_raw_fd(True, False)) escape {
+    AbiViolation("STDIO_UNFLUSHED_BEFORE_RAW_WRITE", _) -> None
+  }
+  assert e_fl == None
+
+  # Valid baseline checks pass without error
+  check_stack_alignment(WindowsX64, 0)
+  check_win64_shadow_space(WindowsX64, 32, 32)
+  check_narrow_int_promotion(Ci16, -5, True)
+  check_c_string_safe("hello world")
+  check_async_buffer_pinned(True, True)
+  check_unwind_boundary(True, False)
+  check_stdio_flushed_before_raw_fd(True, True)
+}

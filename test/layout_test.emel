@@ -1,0 +1,172 @@
+import Layout.{
+  CArray,
+  CBool,
+  CField,
+  CLong,
+  CStruct,
+  CULong,
+  CUnion,
+  Cf32,
+  Cf64,
+  Ci16,
+  Ci32,
+  Ci64,
+  Ci8,
+  Cu32,
+  Cu64,
+  Cu8,
+  DuplicateField,
+  EbInt,
+  EbMemory,
+  EbSse,
+  EmptyAggregate,
+  HfaF32,
+  HfaF64,
+  InvalidAlign,
+  MAX_INT,
+  NegativeOffset,
+  NotHfa,
+  Ptr,
+  SizeOverflow,
+  UnknownField,
+  ZeroArrayLen,
+  align_up,
+  checked_add_nn,
+  classify_aapcs64_hfa,
+  classify_sysv_x64,
+  field_offset,
+  is_power_of_two,
+  layout_struct,
+  layout_union,
+  type_size_align,
+  win64_passes_by_value,
+}
+import Target.{LinuxAarch64, LinuxX64, MacOsArm64, MacOsX64, WindowsX64}
+
+@test
+fn power_of_two_and_align_up_basics() {
+  assert is_power_of_two(1)
+  assert is_power_of_two(16)
+  assert is_power_of_two(0x10000)
+  assert !is_power_of_two(0)
+  assert !is_power_of_two(-16)
+  assert !is_power_of_two(3)
+  assert !is_power_of_two(12)
+
+  assert align_up(0, 16) == 0
+  assert align_up(1, 16) == 16
+  assert align_up(16, 16) == 16
+  assert align_up(17, 16) == 32
+  assert align_up(4096, 4096) == 4096
+  assert align_up(4097, 4096) == 8192
+}
+
+@test
+fn align_up_rejects_overflow_negative_and_bad_align() {
+  r1 = Some(align_up(MAX_INT - 5, 16)) escape { SizeOverflow(_, _) -> None }
+  assert r1 == None
+
+  r2 = Some(align_up(MAX_INT, 2)) escape { SizeOverflow(_, _) -> None }
+  assert r2 == None
+
+  r3 = Some(align_up(-1, 8)) escape { NegativeOffset(-1) -> None }
+  assert r3 == None
+
+  r4 = Some(align_up(10, 0)) escape { InvalidAlign(0) -> None }
+  assert r4 == None
+
+  r5 = Some(align_up(10, 6)) escape { InvalidAlign(6) -> None }
+  assert r5 == None
+
+  r6 = Some(checked_add_nn(MAX_INT, 1)) escape { SizeOverflow(_, _) -> None }
+  assert r6 == None
+}
+
+@test
+fn lp64_vs_llp64_clong_sizes() {
+  assert type_size_align(MacOsArm64, CLong) == (8, 8)
+  assert type_size_align(LinuxX64, CLong) == (8, 8)
+  assert type_size_align(LinuxAarch64, CULong) == (8, 8)
+  assert type_size_align(WindowsX64, CLong) == (4, 4)
+  assert type_size_align(WindowsX64, CULong) == (4, 4)
+
+  s = CStruct([CField("a", CLong), CField("b", Ptr)])
+  assert type_size_align(LinuxX64, s) == (16, 8)
+  assert type_size_align(WindowsX64, s) == (16, 8)
+  lay_l = layout_struct(LinuxX64, [CField("a", CLong), CField("b", Ci32)])
+  lay_w = layout_struct(WindowsX64, [CField("a", CLong), CField("b", Ci32)])
+  assert lay_l.size == 16
+  assert lay_w.size == 8
+}
+
+@test
+fn struct_and_union_validation_errors() {
+  empty_err = Some(layout_struct(LinuxX64, [])) escape { EmptyAggregate -> None }
+  assert empty_err == None
+
+  dup_err = Some(layout_struct(LinuxX64, [CField("x", Ci32), CField("x", Ci32)])) escape {
+    DuplicateField("x") -> None
+  }
+  assert dup_err == None
+
+  zero_arr = Some(type_size_align(LinuxX64, CArray(Ci32, 0))) escape { ZeroArrayLen(0) -> None }
+  assert zero_arr == None
+
+  big_arr = Some(type_size_align(LinuxX64, CArray(Ci64, 536870912))) escape {
+    SizeOverflow(_, _) -> None
+  }
+  assert big_arr == None
+
+  u = layout_union(LinuxX64, [CField("a", Ci8), CField("b", Ci32), CField("c", Ci64)])
+  assert u.size == 8
+  assert u.align == 8
+  assert field_offset(u, "a") == 0
+  assert field_offset(u, "c") == 0
+
+  unk = Some(field_offset(u, "missing")) escape { UnknownField("missing") -> None }
+  assert unk == None
+}
+
+@test
+fn aapcs64_hfa_sysv_eightbyte_and_win64_rules() {
+  vec3 = CStruct([CField("x", Cf32), CField("y", Cf32), CField("z", Cf32)])
+  vec4 = CStruct([CField("x", Cf32), CField("y", Cf32), CField("z", Cf32), CField("w", Cf32)])
+  vec5 = CArray(Cf32, 5)
+  mixed = CStruct([CField("i", Ci32), CField("f", Cf32)])
+  d2 = CStruct([CField("a", Cf64), CField("b", Cf64)])
+  d3 = CStruct([CField("a", Cf64), CField("b", Cf64), CField("c", Cf64)])
+  mix16 = CStruct([CField("a", Cf64), CField("b", Ci64)])
+  rgb3 = CStruct([CField("r", Cu8), CField("g", Cu8), CField("b", Cu8)])
+  nested = CStruct([CField("p", CArray(Cf32, 2)), CField("q", CArray(Cf32, 2))])
+
+  assert classify_aapcs64_hfa(MacOsArm64, vec3) == HfaF32(3)
+  assert classify_aapcs64_hfa(MacOsArm64, vec4) == HfaF32(4)
+  assert classify_aapcs64_hfa(MacOsArm64, nested) == HfaF32(4)
+  assert classify_aapcs64_hfa(MacOsArm64, vec5) == NotHfa
+  assert classify_aapcs64_hfa(MacOsArm64, mixed) == NotHfa
+  assert classify_aapcs64_hfa(MacOsArm64, d2) == HfaF64(2)
+  assert classify_aapcs64_hfa(MacOsArm64, d3) == HfaF64(3)
+  assert classify_aapcs64_hfa(MacOsArm64, Cf32) == NotHfa
+
+  assert classify_sysv_x64(LinuxX64, CStruct([CField("a", Cf32), CField("b", Cf32)])) == [EbSse]
+  assert classify_sysv_x64(LinuxX64, mixed) == [EbInt]
+  assert classify_sysv_x64(LinuxX64, vec4) == [EbSse, EbSse]
+  assert classify_sysv_x64(LinuxX64, mix16) == [EbSse, EbInt]
+  assert classify_sysv_x64(LinuxX64, d3) == [EbMemory]
+  assert classify_sysv_x64(MacOsX64, rgb3) == [EbInt]
+
+  assert win64_passes_by_value(1)
+  assert win64_passes_by_value(2)
+  assert win64_passes_by_value(4)
+  assert win64_passes_by_value(8)
+  assert !win64_passes_by_value(3)
+  assert !win64_passes_by_value(12)
+  assert !win64_passes_by_value(16)
+  assert !win64_passes_by_value(24)
+
+  # Ensure CBool/Ci16 layout basics
+  b_lay = layout_struct(LinuxX64, [CField("flag", CBool), CField("v", Ci16)])
+  assert b_lay.size == 4
+  assert field_offset(b_lay, "v") == 2
+  assert b_lay.padding_bytes == 1
+}

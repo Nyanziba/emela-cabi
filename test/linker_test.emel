@@ -1,0 +1,158 @@
+import Asm.{bytes_of, read_u32_le, u32}
+import Digest.{digest}
+import Linker.{
+  Dll,
+  Dylib,
+  LinkerError,
+  chained_fixup_next,
+  check_ordinal,
+  emit_elf64_dynamic,
+  emit_macho_dynamic,
+  emit_pe32_plus,
+  segments_disjoint,
+  verify_elf64_invariants,
+  verify_macho_invariants,
+  verify_pe32_invariants,
+}
+import Std.Bytes.{Bytes}
+
+@test
+fn sha256_known_vectors() {
+  assert Bytes.to_hex(digest(Bytes.empty(), 0, 0))
+    == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  assert Bytes.to_hex(digest(Bytes.encode_utf8("abc"), 0, 3))
+    == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+@test
+fn macho_elf_pe_roundtrip_invariants() {
+  arm_text = bytes_of([0xC0, 0x03, 0x5F, 0xD6])
+  x64_text = bytes_of([0xC3])
+
+  m64 = emit_macho_dynamic(
+    True,
+    arm_text,
+    Bytes.empty(),
+    0,
+    "test_arm64",
+    [Dylib("/usr/lib/libSystem.B.dylib", ["puts"])],
+    [],
+  )
+  verify_macho_invariants(m64, True)
+
+  mx64 = emit_macho_dynamic(
+    False,
+    x64_text,
+    Bytes.empty(),
+    0,
+    "test_x64",
+    [Dylib("/usr/lib/libSystem.B.dylib", ["puts"])],
+    [],
+  )
+  verify_macho_invariants(mx64, False)
+
+  elf64 = emit_elf64_dynamic(
+    False,
+    "/lib64/ld-linux-x86-64.so.2",
+    ["libc.so.6"],
+    ["exit"],
+    x64_text,
+    Bytes.empty(),
+    0,
+  )
+  verify_elf64_invariants(elf64, False)
+
+  elf_a64 = emit_elf64_dynamic(
+    True,
+    "/lib/ld-linux-aarch64.so.1",
+    ["libc.so.6"],
+    ["exit"],
+    arm_text,
+    Bytes.empty(),
+    0,
+  )
+  verify_elf64_invariants(elf_a64, True)
+
+  pe = emit_pe32_plus(x64_text, 0, [Dll("KERNEL32.DLL", ["ExitProcess"])])
+  verify_pe32_invariants(pe)
+}
+
+@test
+fn linker_rejects_broken_inputs_and_terminates_chained_fixups() {
+  x64_text = bytes_of([0xC3])
+
+  e_rp = Some(
+    emit_macho_dynamic(
+      True,
+      bytes_of([0xC0, 0x03, 0x5F, 0xD6]),
+      Bytes.empty(),
+      0,
+      "bad_rp",
+      [Dylib("@rpath/libMoltenVK.dylib", ["vkCreateInstance"])],
+      [],
+    ),
+  ) escape { LinkerError("MISSING_LC_RPATH", _) -> None }
+  assert e_rp == None
+
+  e_nul = Some(
+    emit_macho_dynamic(
+      False,
+      x64_text,
+      Bytes.empty(),
+      0,
+      "bad_nul",
+      [Dylib("/usr/lib/libSystem.B.dylib", ["pu\u{0000}ts"])],
+      [],
+    ),
+  ) escape { LinkerError("NUL_IN_NAME", _) -> None }
+  assert e_nul == None
+
+  e_ord = Some(check_ordinal(0, 2)) escape { LinkerError("BAD_LIB_ORDINAL", _) -> None }
+  assert e_ord == None
+  e_ord2 = Some(check_ordinal(3, 2)) escape { LinkerError("BAD_LIB_ORDINAL", _) -> None }
+  assert e_ord2 == None
+
+  e_elf = Some(
+    emit_elf64_dynamic(False, "", ["libc.so.6"], ["exit"], x64_text, Bytes.empty(), 0),
+  ) escape { LinkerError("EMPTY_NAME", _) -> None }
+  assert e_elf == None
+
+  e_dup = Some(
+    emit_pe32_plus(
+      x64_text,
+      0,
+      [Dll("KERNEL32.DLL", ["ExitProcess"]), Dll("KERNEL32.DLL", ["GetStdHandle"])],
+    ),
+  ) escape { LinkerError("DUPLICATE_DLL", _) -> None }
+  assert e_dup == None
+
+  e_empty_dll = Some(emit_pe32_plus(x64_text, 0, [Dll("KERNEL32.DLL", [])])) escape {
+    LinkerError("EMPTY_DLL_IMPORTS", _) -> None
+  }
+  assert e_empty_dll == None
+
+  # Multi-page chained fixup chain termination (512 slots/page on x86_64, 2048 on arm64)
+  assert chained_fixup_next(510, 600, 512) == 2
+  assert chained_fixup_next(511, 600, 512) == 0
+  assert chained_fixup_next(599, 600, 512) == 0
+  assert chained_fixup_next(2047, 3000, 2048) == 0
+  assert segments_disjoint(0, 0x4000, 0x4000, 0x4000)
+  assert !segments_disjoint(0, 0x4001, 0x4000, 0x4000)
+
+  # Truncated Mach-O header rejected by verifier
+  e_tr = Some(verify_macho_invariants(bytes_of([0xCF, 0xFA, 0xED, 0xFE]), True)) escape {
+    LinkerError("MACHO_TRUNCATED", _) -> None
+  }
+  assert e_tr == None
+
+  # Bad PE32+ signature rejected
+  bad_pe = Bytes.concat(
+    [
+      bytes_of([0x4D, 0x5A]),
+      Bytes.from_list(List.map(List.range(0, 600), |_| 0)) |> Option.or(Bytes.empty()),
+    ],
+  )
+  e_pe = Some(verify_pe32_invariants(bad_pe)) escape { LinkerError("PE_BAD_SIG", _) -> None }
+  assert e_pe == None
+  assert read_u32_le(bytes_of([0xCF, 0xFA, 0xED, 0xFE]), 0) == u32(0xFEED, 0xFACF)
+}

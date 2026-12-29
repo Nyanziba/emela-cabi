@@ -1,0 +1,1103 @@
+# Checked pure-Emela dynamic executable linker and binary invariant verifiers:
+#   - Mach-O 64 (arm64 + x86_64): LC_DYLD_CHAINED_FIXUPS + SHA-256 LC_CODE_SIGNATURE
+#   - ELF64 (x86_64 + aarch64): PT_PHDR, PT_INTERP, PT_LOAD (R|X & R|W), PT_DYNAMIC
+#   - PE32+ (x86_64): multi-DLL IDT/ILT/IAT/Hint-Name + .reloc (DYNAMIC_BASE, NX_COMPAT)
+
+import Asm.{
+  align_bytes,
+  byte_at,
+  bytes_of,
+  cstr_bytes,
+  fixed_str,
+  little32,
+  pad_to,
+  read_u16_le,
+  read_u32_be,
+  read_u32_le,
+  round_up_unsafe,
+  u16_le,
+  u32,
+  u32s_be,
+  u32s_le,
+  zeros,
+}
+import Digest.{digest}
+import Std.Bytes.{Bytes}
+import Std.Set.{Set}
+
+pub error LinkerError(code: String, detail: String) derive Eq, Show
+
+pub type Dylib(path: String, symbols: List[String]) derive Eq, Show
+pub type Dll(name: String, funcs: List[String]) derive Eq, Show
+
+type FlatImport(ordinal: Int, name: String, str_off: Int)
+
+type MachoLayout(
+  is_arm64: Bool,
+  code_off: Int,
+  text_len: Int,
+  stubs_len: Int,
+  rodata_len: Int,
+  text_seg_size: Int,
+  data_const_off: Int,
+  data_const_size: Int,
+  got_size: Int,
+  seg_align: Int,
+)
+
+# ---- Pre-emission invariant helpers (also modelled in Lean 4) ----
+
+fn has_nul(s: String) -> Bool {
+  List.any(Bytes.to_list(Bytes.encode_utf8(s)), |b| b == 0)
+}
+
+fn starts_with_rpath(s: String) -> Bool {
+  String.starts_with(s, "@rpath/")
+}
+
+pub fn check_valid_c_name(kind: String, s: String) -> () fails LinkerError {
+  if s == "" { fail LinkerError("EMPTY_NAME", "#{kind} cannot be empty") }
+  if has_nul(s) { fail LinkerError("NUL_IN_NAME", "#{kind} contains embedded NUL") }
+}
+
+pub fn check_rpath_satisfied(dylib_paths: List[String], rpaths: List[String]) -> ()
+  fails LinkerError {
+  needs = List.any(dylib_paths, starts_with_rpath)
+  if needs && List.is_empty(rpaths) {
+    fail LinkerError("MISSING_LC_RPATH", "dylib uses @rpath/ but no LC_RPATH entries were provided")
+  }
+}
+
+pub fn check_ordinal(ordinal: Int, dylib_count: Int) -> () fails LinkerError {
+  if ordinal < 1 || ordinal > dylib_count {
+    fail LinkerError("BAD_LIB_ORDINAL", "ordinal #{ordinal} outside 1..=#{dylib_count}")
+  }
+}
+
+pub fn chained_fixup_next(index: Int, total: Int, slots_per_page: Int) -> Int {
+  if index + 1 >= total || (index + 1) % slots_per_page == 0 { 0 } else { 2 }
+}
+
+pub fn segments_disjoint(a_off: Int, a_size: Int, b_off: Int, b_size: Int) -> Bool {
+  a_off + a_size <= b_off || b_off + b_size <= a_off
+}
+
+fn validate_dylibs(dylibs: List[Dylib], rpaths: List[String]) -> () fails LinkerError {
+  if List.is_empty(dylibs) {
+    fail LinkerError("NO_DYLIBS", "Mach-O dynamic binary needs at least one dylib")
+  }
+  paths = List.map(dylibs, |d| d.path)
+  check_rpath_satisfied(paths, rpaths)
+  List.each(rpaths, |rp| check_valid_c_name("LC_RPATH", rp))
+  List.each(dylibs, |d| {
+    check_valid_c_name("dylib path", d.path)
+    List.each(d.symbols, |sym| check_valid_c_name("symbol", sym))
+  })
+}
+
+# ---- Mach-O 64 (arm64 & x86_64) dynamic executable ----
+
+pub fn emit_macho_dynamic(
+  is_arm64: Bool,
+  text: Bytes,
+  rodata: Bytes,
+  entry_off: Int,
+  ident: String,
+  dylibs: List[Dylib],
+  rpaths: List[String],
+) -> Bytes fails LinkerError {
+  if Bytes.size(text) == 0 { fail LinkerError("EMPTY_TEXT", "__text cannot be empty") }
+  check_valid_c_name("codesign identifier", ident)
+  validate_dylibs(dylibs, rpaths)
+  seg_align = if is_arm64 { 0x4000 } else { 0x1000 }
+  stub_stride = if is_arm64 { 12 } else { 6 }
+  imports = flatten_imports(dylibs)
+  total = List.length(imports)
+  if total == 0 {
+    fail LinkerError("NO_IMPORTS", "dynamic Mach-O requires at least one imported symbol")
+  }
+  text_len = Bytes.size(text)
+  stubs_len = total * stub_stride
+  rodata_len = Bytes.size(rodata)
+  has_rodata = rodata_len > 0
+  n_text_sects = if has_rodata { 3 } else { 2 }
+  text_cmd_size = 72 + 80 * n_text_sects
+  dylib_cmds_size = List.fold(dylibs, 0, |acc, d| {
+    acc + round_up_unsafe(24 + Bytes.size(Bytes.encode_utf8(d.path)) + 1, 8)
+  })
+  rpath_cmds_size = List.fold(rpaths, 0, |acc, p| {
+    acc + round_up_unsafe(12 + Bytes.size(Bytes.encode_utf8(p)) + 1, 8)
+  })
+  cmds_size = 72
+    + text_cmd_size
+    + 152
+    + 72
+    + 16
+    + 16
+    + 24
+    + 80
+    + 32
+    + 24
+    + 24
+    + dylib_cmds_size
+    + rpath_cmds_size
+    + 16
+  code_off = round_up_unsafe(32 + cmds_size, 0x1000)
+  text_seg_size = round_up_unsafe(code_off + text_len + stubs_len + rodata_len, seg_align)
+  got_size = total * 8
+  data_const_off = text_seg_size
+  data_const_size = round_up_unsafe(Int.max(got_size, 1), seg_align)
+  linkedit_off = data_const_off + data_const_size
+  layout = MachoLayout(
+    is_arm64:,
+    code_off:,
+    text_len:,
+    stubs_len:,
+    rodata_len:,
+    text_seg_size:,
+    data_const_off:,
+    data_const_size:,
+    got_size:,
+    seg_align:,
+  )
+  stubs = build_macho_stubs(layout, total)
+  data_const = build_macho_got(layout, total)
+  (
+    linkedit_pre,
+    cmds,
+    sig_fileoff,
+    sig_size,
+    code_limit,
+    n_slots,
+    ident_b,
+    cd_len,
+    sb_len,
+    hash_off,
+  ) = build_macho_linkedit(layout, imports, dylibs, rpaths, linkedit_off, entry_off, ident)
+  header = u32s_le(
+    [
+      u32(0xFEED, 0xFACF),
+      if is_arm64 { 0x0100000C } else { 0x01000007 },
+      if is_arm64 { 0 } else { 3 },
+      2,
+      12 + List.length(dylibs) + List.length(rpaths),
+      Bytes.size(cmds),
+      0x00200085,
+      0,
+    ],
+  )
+  prefix = Bytes.concat([pad_to(Bytes.concat([header, cmds]), code_off), text, stubs, rodata])
+  body = Bytes.concat([pad_to(prefix, text_seg_size), data_const, linkedit_pre])
+  sig = build_codesign(
+    body,
+    ident_b,
+    [code_limit, n_slots, text_seg_size, cd_len, sb_len, hash_off, sig_size],
+  )
+  Bytes.concat([pad_to(body, sig_fileoff), sig])
+}
+
+fn flatten_imports(dylibs: List[Dylib]) -> List[FlatImport] {
+  (items, _) = List.fold(List.enumerate(dylibs), ([], 1), |(acc, str_off), (idx, d)| {
+    ord = idx + 1
+    List.fold(d.symbols, (acc, str_off), |(acc, off), sym| {
+      len = Bytes.size(Bytes.encode_utf8(sym))
+      ([FlatImport(ord, sym, off), ..acc], off + 1 + len + 1)
+    })
+  })
+  List.reverse(items)
+}
+
+fn build_macho_stubs(l: MachoLayout, total: Int) -> Bytes {
+  Bytes.concat(
+    List.map(List.range(0, total), |i| {
+      if l.is_arm64 {
+        stub_off = l.code_off + l.text_len + i * 12
+        slot_off = l.data_const_off + i * 8
+        delta = slot_off / 4096 - stub_off / 4096
+        immlo = Int.shift_left(Int.bit_and(delta, 3), 29)
+        immhi = Int.shift_left(Int.bit_and(Int.shift_right_unsigned(delta, 2), 0x7FFFF), 5)
+        adrp = Int.bit_or(Int.bit_or(u32(0x9000, 0x0010), immlo), immhi)
+        page_off = Int.bit_and(slot_off, 0xFFF)
+        ldr = Int.bit_or(u32(0xF940, 0x0210), Int.shift_left(page_off / 8, 10))
+        br = u32(0xD61F, 0x0200)
+        u32s_le([adrp, ldr, br])
+      } else {
+        stub_off = l.code_off + l.text_len + i * 6
+        slot_off = l.data_const_off + i * 8
+        disp = slot_off - (stub_off + 6)
+        Bytes.concat([bytes_of([0xFF, 0x25]), bytes_of(little32(disp))])
+      }
+    }),
+  )
+}
+
+fn build_macho_got(l: MachoLayout, total: Int) -> Bytes {
+  per_page = l.seg_align / 8
+  entries = Bytes.concat(
+    List.map(List.range(0, total), |i| {
+      next = chained_fixup_next(i, total, per_page)
+      hi = Int.bit_or(Int.shift_left(0x8000, 16), Int.shift_left(next, 19))
+      u32s_le([i, hi])
+    }),
+  )
+  pad_to(entries, l.data_const_size)
+}
+
+fn build_macho_linkedit(
+  l: MachoLayout,
+  imports: List[FlatImport],
+  dylibs: List[Dylib],
+  rpaths: List[String],
+  linkedit_off: Int,
+  entry_off: Int,
+  ident: String,
+) -> (Bytes, Bytes, Int, Int, Int, Int, Bytes, Int, Int, Int) {
+  total = List.length(imports)
+  sym_pool = Bytes.concat(
+    [zeros(1), ..List.map(imports, |im| Bytes.concat([bytes_of([0x5F]), cstr_bytes(im.name)]))],
+  )
+  fixups = build_fixups(l, imports, sym_pool)
+  exports = zeros(8)
+  symtab = Bytes.concat(
+    List.map(imports, |im| {
+      u32s_le([im.str_off, Int.bit_or(0x01, Int.shift_left(im.ordinal, 24)), 0, 0])
+    }),
+  )
+  indirect = Bytes.concat([u32s_le(List.range(0, total)), u32s_le(List.range(0, total))])
+  strtab_padded = align_bytes(sym_pool, 8)
+  fixups_size = Bytes.size(fixups)
+  exports_off = linkedit_off + fixups_size
+  symoff = exports_off + 8
+  indirect_off = symoff + Bytes.size(symtab)
+  stroff = indirect_off + Bytes.size(indirect)
+  linkedit_pre = align_bytes(Bytes.concat([fixups, exports, symtab, indirect, strtab_padded]), 16)
+  sig_rel = Bytes.size(linkedit_pre)
+  sig_fileoff = linkedit_off + sig_rel
+  code_limit = sig_fileoff
+  n_slots = (code_limit + 4095) / 4096
+  ident_b = cstr_bytes(ident)
+  hash_off = 88 + Bytes.size(ident_b)
+  cd_len = hash_off + n_slots * 32
+  sb_len = 20 + cd_len
+  sig_size = round_up_unsafe(sb_len, 16)
+  linkedit_filesize = sig_rel + sig_size
+  linkedit_vmsize = round_up_unsafe(linkedit_filesize, l.seg_align)
+  meta = [
+    linkedit_off,
+    fixups_size,
+    exports_off,
+    symoff,
+    indirect_off,
+    stroff,
+    Bytes.size(strtab_padded),
+    linkedit_vmsize,
+    linkedit_filesize,
+    sig_fileoff,
+    sig_size,
+    entry_off,
+  ]
+  cmds = build_macho_cmds(l, total, dylibs, rpaths, meta)
+  (
+    linkedit_pre,
+    cmds,
+    sig_fileoff,
+    sig_size,
+    code_limit,
+    n_slots,
+    ident_b,
+    cd_len,
+    sb_len,
+    hash_off,
+  )
+}
+
+fn build_fixups(l: MachoLayout, imports: List[FlatImport], sym_pool: Bytes) -> Bytes {
+  total = List.length(imports)
+  per_page = l.seg_align / 8
+  page_count = (total + per_page - 1) / per_page
+  seg_struct_size = round_up_unsafe(22 + 2 * page_count, 4)
+  starts = Bytes.concat(
+    [
+      u32s_le([4, 0, 0, 24, 0, 0, seg_struct_size]),
+      bytes_of(u16_le(l.seg_align)),
+      bytes_of(u16_le(6)),
+      u32s_le([l.data_const_off, 0, 0]),
+      bytes_of(u16_le(page_count)),
+      zeros(2 * page_count),
+    ],
+  )
+  starts_padded = pad_to(starts, 24 + seg_struct_size)
+  imports_off = round_up_unsafe(32 + Bytes.size(starts_padded), 8)
+  imports_tbl = u32s_le(
+    List.map(imports, |im| {
+      Int.bit_or(Int.bit_and(im.ordinal, 255), Int.shift_left(im.str_off, 9))
+    }),
+  )
+  symbols_off = imports_off + Bytes.size(imports_tbl)
+  header = u32s_le([0, 32, imports_off, symbols_off, total, 1, 0, 0])
+  align_bytes(
+    Bytes.concat([header, pad_to(starts_padded, imports_off - 32), imports_tbl, sym_pool]),
+    8,
+  )
+}
+
+fn sec_hdr(name: String, seg: String, vals: List[Int]) -> Bytes {
+  Bytes.concat([fixed_str(name, 16), fixed_str(seg, 16), u32s_le(vals)])
+}
+
+fn build_macho_cmds(
+  l: MachoLayout,
+  total: Int,
+  dylibs: List[Dylib],
+  rpaths: List[String],
+  m: List[Int],
+) -> Bytes {
+  at = |i| List.get(m, i) |> Option.or(0)
+  linkedit_off = at(0)
+  fixups_size = at(1)
+  exports_off = at(2)
+  symoff = at(3)
+  indirect_off = at(4)
+  stroff = at(5)
+  strsize = at(6)
+  linkedit_vmsize = at(7)
+  linkedit_filesize = at(8)
+  sig_fileoff = at(9)
+  sig_size = at(10)
+  entry_off = at(11)
+  has_rodata = l.rodata_len > 0
+  n_text_sects = if has_rodata { 3 } else { 2 }
+  stub_stride = if l.is_arm64 { 12 } else { 6 }
+  text_align = if l.is_arm64 { 2 } else { 4 }
+  stub_align = if l.is_arm64 { 2 } else { 1 }
+  ro_align = if l.is_arm64 { 2 } else { 0 }
+  stubs_off = l.code_off + l.text_len
+  ro_off = stubs_off + l.stubs_len
+  text_sec = sec_hdr(
+    "__text",
+    "__TEXT",
+    [l.code_off, 1, l.text_len, 0, l.code_off, text_align, 0, 0, u32(0x8000, 0x0400), 0, 0, 0],
+  )
+  stub_sec = sec_hdr(
+    "__stubs",
+    "__TEXT",
+    [
+      stubs_off,
+      1,
+      l.stubs_len,
+      0,
+      stubs_off,
+      stub_align,
+      0,
+      0,
+      u32(0x8000, 0x0408),
+      0,
+      stub_stride,
+      0,
+    ],
+  )
+  ro_sec = if has_rodata {
+    sec_hdr("__const", "__TEXT", [ro_off, 1, l.rodata_len, 0, ro_off, ro_align, 0, 0, 0, 0, 0, 0])
+  } else {
+    Bytes.empty()
+  }
+  got_sec = sec_hdr(
+    "__got",
+    "__DATA_CONST",
+    [l.data_const_off, 1, l.got_size, 0, l.data_const_off, 3, 0, 0, 6, total, 0, 0],
+  )
+  dylib_cmds = Bytes.concat(
+    List.map(dylibs, |d| {
+      pb = cstr_bytes(d.path)
+      cmdsize = round_up_unsafe(24 + Bytes.size(pb), 8)
+      Bytes.concat(
+        [u32s_le([0x0C, cmdsize, 24, 2, 0x00010000, 0x00010000]), pad_to(pb, cmdsize - 24)],
+      )
+    }),
+  )
+  rpath_cmds = Bytes.concat(
+    List.map(rpaths, |rp| {
+      pb = cstr_bytes(rp)
+      cmdsize = round_up_unsafe(12 + Bytes.size(pb), 8)
+      Bytes.concat([u32s_le([u32(0x8000, 0x001C), cmdsize, 12]), pad_to(pb, cmdsize - 12)])
+    }),
+  )
+  Bytes.concat(
+    [
+      u32s_le([0x19, 72]),
+      fixed_str("__PAGEZERO", 16),
+      u32s_le([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+      u32s_le([0x19, 72 + 80 * n_text_sects]),
+      fixed_str("__TEXT", 16),
+      u32s_le([0, 1, l.text_seg_size, 0, 0, 0, l.text_seg_size, 0, 5, 5, n_text_sects, 0]),
+      text_sec,
+      stub_sec,
+      ro_sec,
+      u32s_le([0x19, 152]),
+      fixed_str("__DATA_CONST", 16),
+      u32s_le(
+        [
+          l.data_const_off,
+          1,
+          l.data_const_size,
+          0,
+          l.data_const_off,
+          0,
+          l.data_const_size,
+          0,
+          3,
+          3,
+          1,
+          0x10,
+        ],
+      ),
+      got_sec,
+      u32s_le([0x19, 72]),
+      fixed_str("__LINKEDIT", 16),
+      u32s_le(
+        [linkedit_off, 1, linkedit_vmsize, 0, linkedit_off, 0, linkedit_filesize, 0, 1, 1, 0, 0],
+      ),
+      u32s_le([u32(0x8000, 0x0034), 16, linkedit_off, fixups_size]),
+      u32s_le([u32(0x8000, 0x0033), 16, exports_off, 8]),
+      u32s_le([0x02, 24, symoff, total, stroff, strsize]),
+      u32s_le(
+        [0x0B, 80, 0, 0, 0, 0, 0, total, 0, 0, 0, 0, 0, 0, indirect_off, total * 2, 0, 0, 0, 0],
+      ),
+      u32s_le([0x0E, 32, 12]),
+      fixed_str("/usr/lib/dyld", 20),
+      u32s_le([0x32, 24, 1, 0x000E0000, 0x000F0000, 0]),
+      u32s_le([u32(0x8000, 0x0028), 24, l.code_off + entry_off, 0, 0, 0]),
+      dylib_cmds,
+      rpath_cmds,
+      u32s_le([0x1D, 16, sig_fileoff, sig_size]),
+    ],
+  )
+}
+
+fn build_codesign(body: Bytes, ident_b: Bytes, m: List[Int]) -> Bytes {
+  at = |i| List.get(m, i) |> Option.or(0)
+  code_limit = at(0)
+  n_slots = at(1)
+  text_seg_size = at(2)
+  cd_len = at(3)
+  sb_len = at(4)
+  hash_off = at(5)
+  sig_size = at(6)
+  header = u32s_be(
+    [
+      u32(0xFADE, 0x0CC0),
+      sb_len,
+      1,
+      0,
+      20,
+      u32(0xFADE, 0x0C02),
+      cd_len,
+      0x00020400,
+      0x00020002,
+      hash_off,
+      88,
+      0,
+      n_slots,
+      code_limit,
+      0x2002000C,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      text_seg_size,
+      0,
+      1,
+    ],
+  )
+  hashes = Bytes.concat(
+    List.map(List.range(0, n_slots), |i| {
+      start = i * 4096
+      end = Int.min(start + 4096, code_limit)
+      digest(body, start, end)
+    }),
+  )
+  pad_to(Bytes.concat([header, ident_b, hashes]), sig_size)
+}
+
+# ---- ELF64 (x86_64 & aarch64) dynamic executable ----
+
+pub fn emit_elf64_dynamic(
+  is_arm64: Bool,
+  interp: String,
+  needed: List[String],
+  symbols: List[String],
+  text: Bytes,
+  rodata: Bytes,
+  entry_off: Int,
+) -> Bytes fails LinkerError {
+  if Bytes.size(text) == 0 { fail LinkerError("EMPTY_TEXT", ".text cannot be empty") }
+  check_valid_c_name("PT_INTERP", interp)
+  if List.is_empty(needed) {
+    fail LinkerError("NO_DT_NEEDED", "dynamic ELF64 requires at least one DT_NEEDED")
+  }
+  List.each(needed, |s| check_valid_c_name("DT_NEEDED", s))
+  List.each(symbols, |s| check_valid_c_name("ELF symbol", s))
+  base = 0x00400000
+  p_align = if is_arm64 { 0x10000 } else { 0x1000 }
+  stub_stride = if is_arm64 { 12 } else { 6 }
+  e_machine = if is_arm64 { 0xB7 } else { 0x3E }
+  reloc_type = if is_arm64 { 1025 } else { 6 }
+  ehdr_size = 64
+  phdr_size = 56
+  phnum = 5
+  n_syms = List.length(symbols)
+  interp_b = cstr_bytes(interp)
+  interp_off = ehdr_size + phdr_size * phnum
+  interp_len = Bytes.size(interp_b)
+
+  (needed_offs, after_needed, cur_off) = List.fold(
+    needed,
+    ([], [zeros(1)], 1),
+    |(offs, parts, off), s| {
+      b = cstr_bytes(s)
+      ([off, ..offs], [b, ..parts], off + Bytes.size(b))
+    },
+  )
+  (sym_offs, str_parts, _) = List.fold(
+    symbols,
+    ([], after_needed, cur_off),
+    |(offs, parts, off), s| {
+      b = cstr_bytes(s)
+      ([off, ..offs], [b, ..parts], off + Bytes.size(b))
+    },
+  )
+  dynstr = Bytes.concat(List.reverse(str_parts))
+  dynstr_len = Bytes.size(dynstr)
+
+  hash_off = round_up_unsafe(interp_off + interp_len, 4)
+  hash = u32s_le([1, n_syms + 1, 0, ..List.map(List.range(0, n_syms + 1), |_| 0)])
+  dynsym_off = round_up_unsafe(hash_off + Bytes.size(hash), 8)
+  dynsym = Bytes.concat(
+    [
+      zeros(24),
+      ..List.map(List.reverse(sym_offs), |no| {
+        Bytes.concat([u32s_le([no]), bytes_of([0x12, 0, 0, 0]), zeros(16)])
+      }),
+    ],
+  )
+  dynstr_off = dynsym_off + Bytes.size(dynsym)
+  rela_off = round_up_unsafe(dynstr_off + dynstr_len, 8)
+  rela_len = n_syms * 24
+
+  code_off = round_up_unsafe(rela_off + rela_len, 0x1000)
+  text_len = Bytes.size(text)
+  stubs_len = n_syms * stub_stride
+  rx_size = code_off + text_len + stubs_len + Bytes.size(rodata)
+  rw_fileoff = round_up_unsafe(rx_size, p_align)
+  rw_vaddr = base + rw_fileoff
+
+  needed_dyn = List.map(List.reverse(needed_offs), |no| (1, no))
+  fixed_dyn = [
+    (4, base + hash_off),
+    (5, base + dynstr_off),
+    (6, base + dynsym_off),
+    (10, dynstr_len),
+    (11, 24),
+    (7, base + rela_off),
+    (8, rela_len),
+    (9, 24),
+    (0, 0),
+  ]
+  dyn_entries = List.append(needed_dyn, fixed_dyn)
+  dyn_size = List.length(dyn_entries) * 16
+  got_off_in_rw = round_up_unsafe(dyn_size, 8)
+  got_vaddr = rw_vaddr + got_off_in_rw
+
+  rela = Bytes.concat(
+    List.map(List.range(0, n_syms), |i| {
+      u32s_le([got_vaddr + i * 8, 0, reloc_type, i + 1, 0, 0])
+    }),
+  )
+  stubs = Bytes.concat(
+    List.map(List.range(0, n_syms), |i| {
+      stub_vaddr = base + code_off + text_len + i * stub_stride
+      slot_vaddr = got_vaddr + i * 8
+      if is_arm64 {
+        delta = slot_vaddr / 4096 - stub_vaddr / 4096
+        immlo = Int.shift_left(Int.bit_and(delta, 3), 29)
+        immhi = Int.shift_left(Int.bit_and(Int.shift_right_unsigned(delta, 2), 0x7FFFF), 5)
+        adrp = Int.bit_or(Int.bit_or(u32(0x9000, 0x0010), immlo), immhi)
+        page_off = Int.bit_and(slot_vaddr, 0xFFF)
+        ldr = Int.bit_or(u32(0xF940, 0x0210), Int.shift_left(page_off / 8, 10))
+        u32s_le([adrp, ldr, u32(0xD61F, 0x0200)])
+      } else {
+        disp = slot_vaddr - (stub_vaddr + 6)
+        Bytes.concat([bytes_of([0xFF, 0x25]), bytes_of(little32(disp))])
+      }
+    }),
+  )
+  dynamic = Bytes.concat(List.map(dyn_entries, |(tag, val)| u32s_le([tag, 0, val, 0])))
+  ehdr = Bytes.concat(
+    [
+      bytes_of([0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+      bytes_of(u16_le(2)),
+      bytes_of(u16_le(e_machine)),
+      u32s_le([1, base + code_off + entry_off, 0, ehdr_size, 0, 0, 0, 0]),
+      bytes_of(u16_le(ehdr_size)),
+      bytes_of(u16_le(phdr_size)),
+      bytes_of(u16_le(phnum)),
+      zeros(6),
+    ],
+  )
+  rw_size = got_off_in_rw + Int.max(n_syms * 8, 8)
+  phdrs = Bytes.concat(
+    [
+      elf_phdr(6, 4, ehdr_size, base + ehdr_size, phdr_size * phnum, 8),
+      elf_phdr(3, 4, interp_off, base + interp_off, interp_len, 1),
+      elf_phdr(1, 5, 0, base, rx_size, p_align),
+      elf_phdr(1, 6, rw_fileoff, rw_vaddr, rw_size, p_align),
+      elf_phdr(2, 6, rw_fileoff, rw_vaddr, dyn_size, 8),
+    ],
+  )
+  rx = Bytes.concat(
+    [
+      pad_to(Bytes.concat([ehdr, phdrs, interp_b]), hash_off),
+      pad_to(hash, dynsym_off - hash_off),
+      dynsym,
+      pad_to(dynstr, rela_off - dynstr_off),
+      pad_to(rela, code_off - rela_off),
+      text,
+      stubs,
+      rodata,
+    ],
+  )
+  pad_to(Bytes.concat([pad_to(rx, rw_fileoff), dynamic]), rw_fileoff + rw_size)
+}
+
+fn elf_phdr(p_type: Int, p_flags: Int, off: Int, vaddr: Int, sz: Int, align: Int) -> Bytes {
+  u32s_le([p_type, p_flags, off, 0, vaddr, 0, vaddr, 0, sz, 0, sz, 0, align, 0])
+}
+
+# ---- PE32+ (x86_64) multi-DLL executable ----
+
+fn validate_dlls(dlls: List[Dll], seen: Set[String]) -> () fails LinkerError {
+  dlls match {
+    [] -> ()
+    [d, ..rest] -> {
+      check_valid_c_name("DLL name", d.name)
+      if Set.contains(seen, d.name) {
+        fail LinkerError("DUPLICATE_DLL", "duplicate DLL import: #{d.name}")
+      }
+      if List.is_empty(d.funcs) {
+        fail LinkerError("EMPTY_DLL_IMPORTS", "DLL #{d.name} has zero imported functions")
+      }
+      List.each(d.funcs, |fn_name| check_valid_c_name("DLL function", fn_name))
+      validate_dlls(rest, Set.insert(seen, d.name))
+    }
+  }
+}
+
+pub fn pe32_rdata_rva_for_text(text_len: Int) -> Int {
+  0x1000 + round_up_unsafe(Int.max(text_len, 1), 0x1000)
+}
+
+pub fn emit_pe32_plus(text: Bytes, entry_off: Int, dlls: List[Dll]) -> Bytes fails LinkerError {
+  if Bytes.size(text) == 0 { fail LinkerError("EMPTY_TEXT", ".text cannot be empty") }
+  if List.is_empty(dlls) { fail LinkerError("NO_DLLS", "PE32+ requires at least one imported DLL") }
+  validate_dlls(dlls, Set.empty())
+  file_align = 0x200
+  sect_align = 0x1000
+  text_rva = 0x1000
+  code_len = Bytes.size(text)
+  rdata_rva = pe32_rdata_rva_for_text(code_len)
+  (rdata, iat_size, idt_off, idt_size) = build_pe_imports(rdata_rva, dlls)
+  reloc_rva = rdata_rva + round_up_unsafe(Int.max(Bytes.size(rdata), 1), sect_align)
+  text_raw_off = file_align
+  text_raw_size = round_up_unsafe(Int.max(code_len, 1), file_align)
+  rdata_raw_off = text_raw_off + text_raw_size
+  rdata_raw_size = round_up_unsafe(Int.max(Bytes.size(rdata), 1), file_align)
+  reloc_raw_off = rdata_raw_off + rdata_raw_size
+  reloc_bytes = bytes_of([0, 0, 0, 0, 8, 0, 0, 0])
+  size_of_image = reloc_rva + sect_align
+
+  dos = pad_to(Bytes.concat([Bytes.encode_utf8("MZ"), zeros(0x3A), u32s_le([0x40])]), 0x40)
+  coff = Bytes.concat(
+    [
+      bytes_of([0x50, 0x45, 0, 0]),
+      bytes_of(u16_le(0x8664)),
+      bytes_of(u16_le(3)),
+      zeros(12),
+      bytes_of(u16_le(240)),
+      bytes_of(u16_le(0x0022)),
+    ],
+  )
+  opt_head = Bytes.concat(
+    [
+      bytes_of(u16_le(0x020B)),
+      zeros(2),
+      u32s_le([text_raw_size, 0, 0, text_rva + entry_off, text_rva]),
+      u32s_le([0x40000000, 1, sect_align, file_align]),
+      bytes_of(u16_le(6)),
+      zeros(6),
+      bytes_of(u16_le(6)),
+      zeros(6),
+      u32s_le([size_of_image, file_align, 0]),
+      bytes_of(u16_le(3)),
+      bytes_of(u16_le(0x0160)),
+      u32s_le([0x00100000, 0, 0x1000, 0, 0x00100000, 0, 0x1000, 0, 0, 16]),
+    ],
+  )
+  dd = Bytes.concat(
+    [
+      zeros(8),
+      u32s_le([rdata_rva + idt_off, idt_size]),
+      zeros(24),
+      u32s_le([reloc_rva, 8]),
+      zeros(48),
+      u32s_le([rdata_rva, iat_size]),
+      zeros(24),
+    ],
+  )
+  sections = Bytes.concat(
+    [
+      pe_sec(
+        ".text",
+        [code_len, text_rva, text_raw_size, text_raw_off, 0, 0, 0, u32(0x6000, 0x0020)],
+      ),
+      pe_sec(
+        ".rdata",
+        [Bytes.size(rdata), rdata_rva, rdata_raw_size, rdata_raw_off, 0, 0, 0, u32(0x4000, 0x0040)],
+      ),
+      pe_sec(".reloc", [8, reloc_rva, file_align, reloc_raw_off, 0, 0, 0, u32(0x4200, 0x0040)]),
+    ],
+  )
+  Bytes.concat(
+    [
+      pad_to(Bytes.concat([dos, coff, opt_head, dd, sections]), text_raw_off),
+      pad_to(text, text_raw_size),
+      pad_to(rdata, rdata_raw_size),
+      pad_to(reloc_bytes, file_align),
+    ],
+  )
+}
+
+fn pe_sec(name: String, vals: List[Int]) -> Bytes {
+  Bytes.concat([fixed_str(name, 8), u32s_le(vals)])
+}
+
+fn build_pe_imports(rdata_rva: Int, dlls: List[Dll]) -> (Bytes, Int, Int, Int) {
+  (dll_iat_offs_rev, iat_size) = List.fold(dlls, ([], 0), |(offs, cur), d| {
+    ([cur, ..offs], cur + (List.length(d.funcs) + 1) * 8)
+  })
+  dll_iat_offs = List.reverse(dll_iat_offs_rev)
+  ilt_off = iat_size
+  idt_off = ilt_off + iat_size
+  idt_size = (List.length(dlls) + 1) * 20
+  (name_offs_rev, name_parts_rev, after_names) = List.fold(
+    dlls,
+    ([], [], idt_off + idt_size),
+    |(offs, parts, cur), d| {
+      b = cstr_bytes(d.name)
+      ([cur, ..offs], [b, ..parts], cur + Bytes.size(b))
+    },
+  )
+  hn_start = round_up_unsafe(after_names, 2)
+  name_pad = zeros(hn_start - after_names)
+  (iat_parts_rev, hn_parts_rev, _) = List.fold(
+    dlls,
+    ([], [], hn_start),
+    |(iat_acc, hn_acc, cur), d| {
+      (d_iat_rev, d_hn_rev, next_cur) = List.fold(d.funcs, ([], [], cur), |(ia, ha, p), fn_name| {
+        entry = align_bytes(Bytes.concat([zeros(2), cstr_bytes(fn_name)]), 2)
+        ([u32s_le([rdata_rva + p, 0]), ..ia], [entry, ..ha], p + Bytes.size(entry))
+      })
+      d_table = Bytes.concat([Bytes.concat(List.reverse(d_iat_rev)), zeros(8)])
+      ([d_table, ..iat_acc], List.append(d_hn_rev, hn_acc), next_cur)
+    },
+  )
+  iat_bytes = Bytes.concat(List.reverse(iat_parts_rev))
+  ilt_bytes = iat_bytes
+  idt_entries = List.map(List.enumerate(dlls), |(idx, _)| {
+    d_off = List.get(dll_iat_offs, idx) |> Option.or(0)
+    n_off = List.get(List.reverse(name_offs_rev), idx) |> Option.or(0)
+    u32s_le([rdata_rva + ilt_off + d_off, 0, 0, rdata_rva + n_off, rdata_rva + d_off])
+  })
+  idt_bytes = Bytes.concat([Bytes.concat(idt_entries), zeros(20)])
+  names_bytes = Bytes.concat(List.reverse(name_parts_rev))
+  hn_bytes = Bytes.concat(List.reverse(hn_parts_rev))
+  (
+    Bytes.concat([iat_bytes, ilt_bytes, idt_bytes, names_bytes, name_pad, hn_bytes]),
+    iat_size,
+    idt_off,
+    idt_size,
+  )
+}
+
+# ---- Round-trip binary invariant verifiers ----
+
+pub fn verify_macho_invariants(bin: Bytes, expect_arm64: Bool) -> () fails LinkerError {
+  if Bytes.size(bin) < 32 { fail LinkerError("MACHO_TRUNCATED", "Mach-O smaller than 32B header") }
+  if read_u32_le(bin, 0) != u32(0xFEED, 0xFACF) {
+    fail LinkerError("MACHO_BAD_MAGIC", "invalid MH_MAGIC_64")
+  }
+  want_cpu = if expect_arm64 { 0x0100000C } else { 0x01000007 }
+  if read_u32_le(bin, 4) != want_cpu {
+    fail LinkerError("MACHO_BAD_CPU", "CPU type mismatch")
+  }
+  ncmds = read_u32_le(bin, 16)
+  seg_align = if expect_arm64 { 0x4000 } else { 0x1000 }
+  (sig_off, sig_sz, text_end, dc_off, dc_sz, le_off) = scan_macho_cmds(
+    bin,
+    32,
+    ncmds,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+  )
+  if sig_off == 0 || sig_sz < 108 || sig_off + sig_sz > Bytes.size(bin) {
+    fail LinkerError("MACHO_BAD_SIG", "invalid LC_CODE_SIGNATURE bounds")
+  }
+  if text_end % seg_align != 0 || dc_off % seg_align != 0 || le_off % seg_align != 0 {
+    fail LinkerError("MACHO_BAD_ALIGN", "segment not aligned to #{seg_align}")
+  }
+  if !segments_disjoint(0, text_end, dc_off, dc_sz) || dc_off + dc_sz > le_off {
+    fail LinkerError("MACHO_SEG_OVERLAP", "Mach-O segments overlap")
+  }
+  if read_u32_be(bin, sig_off) != u32(0xFADE, 0x0CC0) {
+    fail LinkerError("MACHO_BAD_SB", "invalid SuperBlob magic")
+  }
+  cd_off = sig_off + 20
+  if read_u32_be(bin, cd_off) != u32(0xFADE, 0x0C02) {
+    fail LinkerError("MACHO_BAD_CD", "invalid CodeDirectory magic")
+  }
+  code_limit = read_u32_be(bin, cd_off + 32)
+  if code_limit != sig_off {
+    fail LinkerError(
+      "MACHO_CODELIMIT_SHORT",
+      "codeLimit (#{code_limit}) must cover up to sig_off (#{sig_off})",
+    )
+  }
+}
+
+fn scan_macho_cmds(
+  bin: Bytes,
+  off: Int,
+  left: Int,
+  sig_off: Int,
+  sig_sz: Int,
+  text_end: Int,
+  dc_off: Int,
+  dc_sz: Int,
+  le_off: Int,
+) -> (Int, Int, Int, Int, Int, Int) {
+  if left == 0 || off + 8 > Bytes.size(bin) {
+    (sig_off, sig_sz, text_end, dc_off, dc_sz, le_off)
+  } else {
+    cmd = read_u32_le(bin, off)
+    cmdsize = read_u32_le(bin, off + 4)
+    if cmd == 0x1D {
+      scan_macho_cmds(
+        bin,
+        off + cmdsize,
+        left - 1,
+        read_u32_le(bin, off + 8),
+        read_u32_le(bin, off + 12),
+        text_end,
+        dc_off,
+        dc_sz,
+        le_off,
+      )
+    } else if cmd == 0x19 {
+      tag = read_u32_le(bin, off + 8)
+      fileoff = read_u32_le(bin, off + 40)
+      filesize = read_u32_le(bin, off + 48)
+      if tag == 0x45545F5F && byte_at(bin, off + 12) == 0x58 {
+        # "__TEXT"
+        scan_macho_cmds(
+          bin,
+          off + cmdsize,
+          left - 1,
+          sig_off,
+          sig_sz,
+          fileoff + filesize,
+          dc_off,
+          dc_sz,
+          le_off,
+        )
+      } else if tag == 0x41445F5F && byte_at(bin, off + 12) == 0x54 {
+        # "__DATA_CONST"
+        scan_macho_cmds(
+          bin,
+          off + cmdsize,
+          left - 1,
+          sig_off,
+          sig_sz,
+          text_end,
+          fileoff,
+          filesize,
+          le_off,
+        )
+      } else if tag == 0x494C5F5F && byte_at(bin, off + 12) == 0x4E {
+        # "__LINKEDIT"
+        scan_macho_cmds(
+          bin,
+          off + cmdsize,
+          left - 1,
+          sig_off,
+          sig_sz,
+          text_end,
+          dc_off,
+          dc_sz,
+          fileoff,
+        )
+      } else {
+        scan_macho_cmds(
+          bin,
+          off + cmdsize,
+          left - 1,
+          sig_off,
+          sig_sz,
+          text_end,
+          dc_off,
+          dc_sz,
+          le_off,
+        )
+      }
+    } else {
+      scan_macho_cmds(
+        bin,
+        off + cmdsize,
+        left - 1,
+        sig_off,
+        sig_sz,
+        text_end,
+        dc_off,
+        dc_sz,
+        le_off,
+      )
+    }
+  }
+}
+
+pub fn verify_elf64_invariants(bin: Bytes, expect_arm64: Bool) -> () fails LinkerError {
+  if Bytes.size(bin) < 64 { fail LinkerError("ELF_TRUNCATED", "ELF64 smaller than 64B header") }
+  if (
+    byte_at(bin, 0) != 0x7F
+      || byte_at(bin, 1) != 0x45
+      || byte_at(bin, 2) != 0x4C
+      || byte_at(bin, 3) != 0x46
+  ) {
+    fail LinkerError("ELF_BAD_MAGIC", "invalid ELF magic")
+  }
+  want_mach = if expect_arm64 { 0xB7 } else { 0x3E }
+  if read_u16_le(bin, 18) != want_mach { fail LinkerError("ELF_BAD_MACHINE", "e_machine mismatch") }
+  p_align = if expect_arm64 { 0x10000 } else { 0x1000 }
+  phoff = read_u32_le(bin, 32)
+  phnum = read_u16_le(bin, 56)
+  (rx_off, rx_sz, rw_off, rw_sz) = scan_elf_phdrs(bin, phoff, phnum, p_align, 0, 0, 0, 0)
+  if rx_sz == 0 || rw_sz == 0 {
+    fail LinkerError("ELF_MISSING_LOAD", "missing R|X or R|W PT_LOAD segment")
+  }
+  if !segments_disjoint(rx_off, rx_sz, rw_off, rw_sz) {
+    fail LinkerError("ELF_SEG_OVERLAP", "ELF64 PT_LOAD segments overlap")
+  }
+}
+
+fn scan_elf_phdrs(
+  bin: Bytes,
+  off: Int,
+  left: Int,
+  want_align: Int,
+  rx_off: Int,
+  rx_sz: Int,
+  rw_off: Int,
+  rw_sz: Int,
+) -> (Int, Int, Int, Int) fails LinkerError {
+  if left == 0 {
+    (rx_off, rx_sz, rw_off, rw_sz)
+  } else {
+    ptype = read_u32_le(bin, off)
+    pflags = read_u32_le(bin, off + 4)
+    poff = read_u32_le(bin, off + 8)
+    pvaddr = read_u32_le(bin, off + 16)
+    psz = read_u32_le(bin, off + 32)
+    palign = read_u32_le(bin, off + 48)
+    if ptype == 1 {
+      if palign != want_align {
+        fail LinkerError("ELF_BAD_ALIGN", "PT_LOAD p_align #{palign} != #{want_align}")
+      }
+      if poff % palign != pvaddr % palign {
+        fail LinkerError("ELF_CONGRUENCE", "p_offset mod p_align != p_vaddr mod p_align")
+      }
+      if pflags == 5 {
+        scan_elf_phdrs(bin, off + 56, left - 1, want_align, poff, psz, rw_off, rw_sz)
+      } else if pflags == 6 {
+        scan_elf_phdrs(bin, off + 56, left - 1, want_align, rx_off, rx_sz, poff, psz)
+      } else {
+        scan_elf_phdrs(bin, off + 56, left - 1, want_align, rx_off, rx_sz, rw_off, rw_sz)
+      }
+    } else {
+      scan_elf_phdrs(bin, off + 56, left - 1, want_align, rx_off, rx_sz, rw_off, rw_sz)
+    }
+  }
+}
+
+pub fn verify_pe32_invariants(bin: Bytes) -> () fails LinkerError {
+  if Bytes.size(bin) < 0x200 { fail LinkerError("PE_TRUNCATED", "PE32+ smaller than 0x200") }
+  if byte_at(bin, 0) != 0x4D || byte_at(bin, 1) != 0x5A {
+    fail LinkerError("PE_BAD_MZ", "missing MZ magic")
+  }
+  pe_off = read_u32_le(bin, 0x3C)
+  if read_u32_le(bin, pe_off) != 0x00004550 {
+    fail LinkerError("PE_BAD_SIG", "missing PE signature")
+  }
+  if read_u16_le(bin, pe_off + 4) != 0x8664 {
+    fail LinkerError("PE_BAD_MACHINE", "expected AMD64 (0x8664)")
+  }
+  opt = pe_off + 24
+  if read_u16_le(bin, opt) != 0x020B {
+    fail LinkerError("PE_BAD_MAGIC", "expected PE32+ magic 0x020B")
+  }
+  size_of_img = read_u32_le(bin, opt + 56)
+  dd = opt + 112
+  idt_rva = read_u32_le(bin, dd + 8)
+  idt_sz = read_u32_le(bin, dd + 12)
+  reloc_rva = read_u32_le(bin, dd + 40)
+  reloc_sz = read_u32_le(bin, dd + 44)
+  iat_rva = read_u32_le(bin, dd + 96)
+  iat_sz = read_u32_le(bin, dd + 100)
+  if idt_rva == 0 || idt_sz == 0 || iat_rva == 0 || iat_sz == 0 || reloc_rva == 0 || reloc_sz == 0 {
+    fail LinkerError("PE_BAD_DD", "missing IDT, IAT, or reloc DataDirectory")
+  }
+  if (
+    idt_rva + idt_sz > size_of_img
+      || iat_rva + iat_sz > size_of_img
+      || reloc_rva + reloc_sz > size_of_img
+  ) {
+    fail LinkerError("PE_DD_OOB", "DataDirectory exceeds SizeOfImage")
+  }
+  sec_off = opt + 240
+  t_rva = read_u32_le(bin, sec_off + 12)
+  t_raw = read_u32_le(bin, sec_off + 16)
+  t_ptr = read_u32_le(bin, sec_off + 20)
+  r_rva = read_u32_le(bin, sec_off + 40 + 12)
+  r_raw = read_u32_le(bin, sec_off + 40 + 16)
+  r_ptr = read_u32_le(bin, sec_off + 40 + 20)
+  l_rva = read_u32_le(bin, sec_off + 80 + 12)
+  l_raw = read_u32_le(bin, sec_off + 80 + 16)
+  l_ptr = read_u32_le(bin, sec_off + 80 + 20)
+  if (
+    !segments_disjoint(t_ptr, t_raw, r_ptr, r_raw) || !segments_disjoint(r_ptr, r_raw, l_ptr, l_raw)
+  ) {
+    fail LinkerError("PE_SEC_OVERLAP", "PE32+ file sections overlap")
+  }
+  if t_rva >= r_rva || r_rva >= l_rva || l_rva >= size_of_img {
+    fail LinkerError("PE_RVA_ORDER", "PE32+ section RVAs out of order")
+  }
+  if l_ptr + l_raw > Bytes.size(bin) {
+    fail LinkerError("PE_FILE_SHORT", "PE32+ file truncated before .reloc end")
+  }
+}

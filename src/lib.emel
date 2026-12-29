@@ -1,0 +1,18 @@
+# Public entry module for `emela-cabi` (pure Emela: runs on js, native, wasm, and asm).
+
+import Target.{Target, abi_of}
+import Layout.{align_up, is_power_of_two, layout_struct, layout_union}
+import Callconv.{plan_call}
+import Egl.{
+  emit_linux_x64_egl_gl_probe,
+  emit_linux_x64_rocm_hip_probe,
+  emit_macos_arm64_cgl_gl_probe,
+  emit_macos_x64_cgl_gl_probe,
+  emit_windows_x64_cuda_probe,
+  validate_egl_int_attrs,
+}
+import Linker.{verify_elf64_invariants, verify_macho_invariants, verify_pe32_invariants}
+
+pub fn version() -> String {
+  "0.1.0"
+}

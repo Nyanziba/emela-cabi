@@ -1,0 +1,79 @@
+import Cabi.Asm.{AsmError}
+import Cabi.Egl.{
+  EglError,
+  emit_linux_x64_egl_gl_probe,
+  emit_linux_x64_rocm_hip_probe,
+  emit_macos_arm64_cgl_gl_probe,
+  emit_macos_x64_cgl_gl_probe,
+  emit_windows_x64_cuda_probe,
+}
+import Cabi.Linker.{LinkerError}
+import Std.Bytes.{Bytes}
+import Std.Process.{
+  Args,
+  EXIT_FAILURE,
+  EXIT_SUCCESS,
+  ExitCode,
+  Stderr,
+  Stdout,
+  SystemArgs,
+  SystemStderr,
+  SystemStdout,
+}
+
+fn emit_for(name: String) -> Bytes fails AsmError | LinkerError | EglError {
+  # ClearColor (0.2, 0.4, 0.8, 1.0) in IEEE 754 binary32 bits -> RGBA ~(51, 102, 204, 255)
+  r = 0x3E4CCCCD
+  g = 0x3ECCCCCD
+  b = 0x3F4CCCCD
+  a = 0x3F800000
+  name match {
+    "linux-x64-egl" -> emit_linux_x64_egl_gl_probe(r, g, b, a)
+    "linux-x64-hip" -> emit_linux_x64_rocm_hip_probe()
+    "macos-arm64-cgl" -> emit_macos_arm64_cgl_gl_probe(r, g, b, a)
+    "macos-x64-cgl" -> emit_macos_x64_cgl_gl_probe(r, g, b, a)
+    "windows-x64-cuda" -> emit_windows_x64_cuda_probe()
+    _ -> fail EglError(
+      "UNKNOWN_TARGET",
+      "expected linux-x64-egl | linux-x64-hip | macos-arm64-cgl | macos-x64-cgl | windows-x64-cuda, got #{name}",
+    )
+  }
+}
+
+fn main() -> ExitCode {
+  with SystemArgs, SystemStdout, SystemStderr {
+    args <- Args
+    stdout <- Stdout
+    stderr <- Stderr
+    args.list() match {
+      [name] -> {
+        hex = Bytes.to_hex(emit_for(name)) escape {
+          AsmError(code:, detail:) -> {
+            stderr.print_line("#{code}: #{detail}")
+            ""
+          }
+          LinkerError(code:, detail:) -> {
+            stderr.print_line("#{code}: #{detail}")
+            ""
+          }
+          EglError(code:, detail:) -> {
+            stderr.print_line("#{code}: #{detail}")
+            ""
+          }
+        }
+        if hex == "" {
+          EXIT_FAILURE
+        } else {
+          stdout.print(hex)
+          EXIT_SUCCESS
+        }
+      }
+      _ -> {
+        stderr.print_line(
+          "usage: emit_gpu (linux-x64-egl | linux-x64-hip | macos-arm64-cgl | macos-x64-cgl | windows-x64-cuda)",
+        )
+        EXIT_FAILURE
+      }
+    }
+  }
+}

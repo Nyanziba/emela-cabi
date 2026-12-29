@@ -1,0 +1,1207 @@
+# Typed EGL/OpenGL/Vulkan/OpenCL/CUDA ABI layouts, attribute validators,
+# and 100% pure-Emela assembly + linker GPU executable generators (zero pre-dumped hex).
+
+import Asm.{
+  AsmError,
+  A64Asm,
+  X64Asm,
+  X64Reg,
+  Gp,
+  Sp,
+  Rax,
+  Rbx,
+  Rcx,
+  Rdx,
+  Rbp,
+  Rsp,
+  Rsi,
+  Rdi,
+  Reg8,
+  Reg9,
+  Reg10,
+  Reg11,
+  Reg12,
+  Reg13,
+  Reg14,
+  Reg15,
+  a64_add_sp,
+  a64_add_sp_imm,
+  a64_adrp_add,
+  a64_b,
+  a64_b_eq,
+  a64_bind,
+  a64_bl_stub,
+  a64_cbnz64,
+  a64_cbz32,
+  a64_cbz64,
+  a64_cmp32_reg,
+  a64_f32_imm,
+  a64_finish,
+  a64_imm32,
+  a64_label,
+  a64_ldp_post_sp,
+  a64_ldr32,
+  a64_ldr64,
+  a64_mov,
+  a64_new,
+  a64_ret,
+  a64_rodata,
+  a64_stp_pre_sp,
+  a64_str32,
+  a64_str64,
+  a64_sub_sp,
+  bytes_of,
+  cstr_bytes,
+  u32s_le,
+  x64_add_r32_imm8,
+  x64_add_rr64,
+  x64_add_rsp,
+  x64_and_r32_imm8,
+  x64_bind,
+  x64_call_iat,
+  x64_call_lbl,
+  x64_call_reg,
+  x64_call_stub,
+  x64_check_frame_align,
+  x64_cmp_r32_imm,
+  x64_finish,
+  x64_je,
+  x64_jl,
+  x64_jmp,
+  x64_jne,
+  x64_label,
+  x64_lea_disp,
+  x64_lea_rip,
+  x64_mov_al_imm8,
+  x64_mov_imm32,
+  x64_mov_imm64,
+  x64_mov_m8_idx_r,
+  x64_mov_mr32,
+  x64_mov_mr64,
+  x64_mov_rm32,
+  x64_mov_rm64,
+  x64_mov_rr,
+  x64_mov_rr32,
+  x64_movd_xmm_r32,
+  x64_movzx_r64_m8_idx,
+  x64_new,
+  x64_pop,
+  x64_push,
+  x64_ret,
+  x64_rodata,
+  x64_shl_r64_imm8,
+  x64_shr_r32_imm8,
+  x64_sub_rsp,
+  x64_test_rr32,
+  x64_test_rr64,
+  x64_xor_rr32,
+}
+import Callconv.{CallPlan, plan_call}
+import Layout.{
+  AggregateLayout,
+  CField,
+  CStruct,
+  CType,
+  DuplicateField,
+  EmptyAggregate,
+  Cf32,
+  Ci32,
+  InvalidAlign,
+  NegativeOffset,
+  Ptr,
+  SizeOverflow,
+  Cu32,
+  Cu64,
+  ZeroArrayLen,
+  layout_struct,
+}
+import Linker.{Dll, Dylib, LinkerError, emit_elf64_dynamic, emit_macho_dynamic, emit_pe32_plus}
+import Target.{Target}
+import Std.Bytes.{Bytes}
+
+pub error EglError(code: String, detail: String) derive Eq, Show
+
+pub const EGL_NONE: Int = 0x3038
+pub const EGL_SURFACE_TYPE: Int = 0x3033
+pub const EGL_PBUFFER_BIT: Int = 0x0001
+pub const EGL_RED_SIZE: Int = 0x3024
+pub const EGL_GREEN_SIZE: Int = 0x3023
+pub const EGL_BLUE_SIZE: Int = 0x3022
+pub const EGL_ALPHA_SIZE: Int = 0x3021
+pub const EGL_RENDERABLE_TYPE: Int = 0x3040
+pub const EGL_OPENGL_BIT: Int = 0x0008
+pub const EGL_WIDTH: Int = 0x3057
+pub const EGL_HEIGHT: Int = 0x3056
+pub const EGL_OPENGL_API: Int = 0x30A2
+pub const EGL_PLATFORM_SURFACELESS_MESA: Int = 0x31DD
+
+# ---- Graphics C struct layouts computed through Cabi.Layout ----
+
+pub fn vk_buffer_create_info_layout(target: Target) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  layout_struct(
+    target,
+    [
+      CField("sType", Ci32),
+      CField("pNext", Ptr),
+      CField("flags", Cu32),
+      CField("size", Cu64),
+      CField("usage", Cu32),
+      CField("sharingMode", Ci32),
+      CField("queueFamilyIndexCount", Cu32),
+      CField("pQueueFamilyIndices", Ptr),
+    ],
+  )
+}
+
+pub fn vk_shader_module_create_info_layout(target: Target) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  layout_struct(
+    target,
+    [
+      CField("sType", Ci32),
+      CField("pNext", Ptr),
+      CField("flags", Cu32),
+      CField("codeSize", Cu64),
+      CField("pCode", Ptr),
+    ],
+  )
+}
+
+pub fn vk_pipeline_shader_stage_ci_layout(target: Target) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  layout_struct(
+    target,
+    [
+      CField("sType", Ci32),
+      CField("pNext", Ptr),
+      CField("flags", Cu32),
+      CField("stage", Cu32),
+      CField("module", Cu64),
+      CField("pName", Ptr),
+      CField("pSpecializationInfo", Ptr),
+    ],
+  )
+}
+
+pub fn vk_compute_pipeline_ci_layout(target: Target) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  stage = CStruct(
+    [
+      CField("sType", Ci32),
+      CField("pNext", Ptr),
+      CField("flags", Cu32),
+      CField("stage", Cu32),
+      CField("module", Cu64),
+      CField("pName", Ptr),
+      CField("pSpecializationInfo", Ptr),
+    ],
+  )
+  layout_struct(
+    target,
+    [
+      CField("sType", Ci32),
+      CField("pNext", Ptr),
+      CField("flags", Cu32),
+      CField("stage", stage),
+      CField("layout", Cu64),
+      CField("basePipelineHandle", Cu64),
+      CField("basePipelineIndex", Ci32),
+    ],
+  )
+}
+
+pub fn vk_write_descriptor_set_layout(target: Target) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  layout_struct(
+    target,
+    [
+      CField("sType", Ci32),
+      CField("pNext", Ptr),
+      CField("dstSet", Cu64),
+      CField("dstBinding", Cu32),
+      CField("dstArrayElement", Cu32),
+      CField("descriptorCount", Cu32),
+      CField("descriptorType", Ci32),
+      CField("pImageInfo", Ptr),
+      CField("pBufferInfo", Ptr),
+      CField("pTexelBufferView", Ptr),
+    ],
+  )
+}
+
+pub fn mtl_size_layout(target: Target) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  layout_struct(target, [CField("width", Cu64), CField("height", Cu64), CField("depth", Cu64)])
+}
+
+pub fn vec3_layout(target: Target) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  layout_struct(target, [CField("x", Cf32), CField("y", Cf32), CField("z", Cf32)])
+}
+
+pub fn vec4_layout(target: Target) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  layout_struct(
+    target,
+    [CField("x", Cf32), CField("y", Cf32), CField("z", Cf32), CField("w", Cf32)],
+  )
+}
+
+# ---- EGL attribute validators ----
+
+pub fn validate_egl_int_attrs(attrs: List[Int]) -> () fails EglError {
+  validate_egl_attrs_go("EGLint", attrs, 0)
+}
+
+pub fn validate_egl_attrib_attrs(attrs: List[Int], element_bytes: Int) -> () fails EglError {
+  if element_bytes != 8 {
+    fail EglError("EGL_ATTRIB_WIDTH", "EGLAttrib requires 8-byte elements, got #{element_bytes}")
+  }
+  validate_egl_attrs_go("EGLAttrib", attrs, 0)
+}
+
+fn validate_egl_attrs_go(kind: String, attrs: List[Int], pair_idx: Int) -> () fails EglError {
+  attrs match {
+    [] -> fail EglError(
+      "EGL_MISSING_NONE",
+      "#{kind} attribute list must end with EGL_NONE (0x3038)",
+    )
+    [EGL_NONE] -> ()
+    [EGL_NONE, ..rest] -> fail EglError(
+      "EGL_TRAILING_AFTER_NONE",
+      "#{kind} has entries after EGL_NONE",
+    )
+    [key] -> fail EglError(
+      "EGL_ODD_ATTR_LIST",
+      "#{kind} attribute key #{key} at pair #{pair_idx} has no value",
+    )
+    [key, val, ..rest] -> {
+      if val == EGL_NONE {
+        fail EglError(
+          "EGL_NONE_AS_VALUE",
+          "#{kind} attribute key #{key} at pair #{pair_idx} used EGL_NONE as value",
+        )
+      }
+      if (key == EGL_WIDTH || key == EGL_HEIGHT) && val <= 0 {
+        fail EglError(
+          "EGL_BAD_DIMENSION",
+          "#{kind} dimension attribute #{key} must be positive, got #{val}",
+        )
+      }
+      if (
+        key == EGL_RED_SIZE
+          || key == EGL_GREEN_SIZE
+          || key == EGL_BLUE_SIZE
+          || key == EGL_ALPHA_SIZE
+      )
+        && val < 0 {
+        fail EglError(
+          "EGL_BAD_COLOR_SIZE",
+          "#{kind} color size attribute #{key} cannot be negative: #{val}",
+        )
+      }
+      validate_egl_attrs_go(kind, rest, pair_idx + 1)
+    }
+  }
+}
+
+# ---- Graphics C ABI CallPlan constructors ----
+
+pub fn gl_tex_image_2d_plan(target: Target) -> CallPlan
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  plan_call(target, [Cu32, Ci32, Ci32, Ci32, Ci32, Ci32, Cu32, Cu32, Ptr], [], None)
+}
+
+pub fn gl_clear_color_plan(target: Target) -> CallPlan
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  plan_call(target, [Cf32, Cf32, Cf32, Cf32], [], None)
+}
+
+pub fn gl_read_pixels_plan(target: Target) -> CallPlan
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  plan_call(target, [Ci32, Ci32, Ci32, Ci32, Cu32, Cu32, Ptr], [], None)
+}
+
+pub fn egl_choose_config_plan(target: Target) -> CallPlan
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  plan_call(target, [Ptr, Ptr, Ptr, Ci32, Ptr], [], Some(Cu32))
+}
+
+pub fn cl_enqueue_ndrange_plan(target: Target) -> CallPlan
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  plan_call(target, [Ptr, Ptr, Cu32, Ptr, Ptr, Ptr, Cu32, Ptr, Ptr], [], Some(Ci32))
+}
+
+pub fn cu_launch_kernel_plan(target: Target) -> CallPlan
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  plan_call(target, [Ptr, Cu32, Cu32, Cu32, Cu32, Cu32, Cu32, Cu32, Ptr, Ptr, Ptr], [], Some(Ci32))
+}
+
+pub fn metal_max_tg_plan(target: Target) -> CallPlan
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  sz = CStruct([CField("w", Cu64), CField("h", Cu64), CField("d", Cu64)])
+  plan_call(target, [Ptr, Ptr], [], Some(sz))
+}
+
+# ---- 100% pure-Emela GPU executable generators (zero pre-dumped hex) ----
+
+fn sysv_abort_z64(b: X64Asm, reg: X64Reg, code: Int, epi: Int) -> X64Asm {
+  (b1, ok) = x64_label(b)
+  b1
+    |> x64_test_rr64(reg, reg)
+    |> x64_jne(ok)
+    |> x64_mov_imm32(Rax, code)
+    |> x64_jmp(epi)
+    |> x64_bind(ok)
+}
+
+fn sysv_zero_frame(b: X64Asm, off: Int, len: Int) -> X64Asm {
+  b0 = x64_xor_rr32(b, Rax, Rax)
+  List.fold(List.range(0, len / 8), b0, |acc, i| x64_mov_mr64(acc, Rsp, off + i * 8, Rax))
+}
+
+fn sysv_prologue(b: X64Asm, frame: Int) -> X64Asm fails AsmError {
+  x64_check_frame_align(6, frame)
+  b
+    |> x64_push(Rbp)
+    |> x64_mov_rr(Rbp, Rsp)
+    |> x64_push(Rbx)
+    |> x64_push(Reg12)
+    |> x64_push(Reg13)
+    |> x64_push(Reg14)
+    |> x64_push(Reg15)
+    |> x64_sub_rsp(frame)
+}
+
+fn sysv_epilogue(b: X64Asm, frame: Int) -> X64Asm {
+  b
+    |> x64_add_rsp(frame)
+    |> x64_pop(Reg15)
+    |> x64_pop(Reg14)
+    |> x64_pop(Reg13)
+    |> x64_pop(Reg12)
+    |> x64_pop(Rbx)
+    |> x64_pop(Rbp)
+    |> x64_ret()
+}
+
+## Emits a standalone Linux x86_64 ELF64 binary linking libc.so.6, libEGL.so.1, and libGL.so.1.
+## Prints GL_RENDERER, calls fflush(NULL), then writes the cleared 4-byte RGBA pixel to stdout.
+pub fn emit_linux_x64_egl_gl_probe(r_bits: Int, g_bits: Int, b_bits: Int, a_bits: Int) -> Bytes
+  fails AsmError | LinkerError | EglError {
+  cfg_attrs = [
+    EGL_SURFACE_TYPE,
+    EGL_PBUFFER_BIT,
+    EGL_RED_SIZE,
+    8,
+    EGL_GREEN_SIZE,
+    8,
+    EGL_BLUE_SIZE,
+    8,
+    EGL_ALPHA_SIZE,
+    8,
+    EGL_RENDERABLE_TYPE,
+    EGL_OPENGL_BIT,
+    EGL_NONE,
+  ]
+  pb_attrs = [EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE]
+  ctx_attrs = [EGL_NONE]
+  validate_egl_int_attrs(cfg_attrs)
+  validate_egl_int_attrs(pb_attrs)
+  validate_egl_int_attrs(ctx_attrs)
+
+  b0 = x64_new()
+  (b1, c_plat) = x64_rodata(b0, cstr_bytes("eglGetPlatformDisplay"))
+  (b2, c_cfg) = x64_rodata(b1, u32s_le(cfg_attrs))
+  (b3, c_pb) = x64_rodata(b2, u32s_le(pb_attrs))
+  (b4, c_ctx) = x64_rodata(b3, u32s_le(ctx_attrs))
+  (b5, main_lbl) = x64_label(b4)
+  (b6, try_def) = x64_label(b5)
+  (b7, have_dpy) = x64_label(b6)
+  (b8, epi) = x64_label(b7)
+
+  # Stub indices: 0=exit, 1=puts, 2=fflush, 3=write, 4=eglGetProcAddress, 5=eglGetDisplay,
+  # 6=eglInitialize, 7=eglBindAPI, 8=eglChooseConfig, 9=eglCreateContext,
+  # 10=eglCreatePbufferSurface, 11=eglMakeCurrent, 12=glGetString, 13=glClearColor,
+  # 14=glClear, 15=glFinish, 16=glReadPixels
+  frame = 88
+  b9 = b8
+    |> x64_call_lbl(main_lbl)
+    |> x64_mov_rr32(Rdi, Rax)
+    |> x64_call_stub(0)
+    |> x64_bind(main_lbl)
+  b10 = sysv_prologue(b9, frame)
+  b11 = b10
+    |> x64_lea_rip(Rdi, c_plat)
+    |> x64_call_stub(4)
+    |> x64_test_rr64(Rax, Rax)
+    |> x64_je(try_def)
+    |> x64_mov_imm32(Rdi, EGL_PLATFORM_SURFACELESS_MESA)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_call_reg(Rax)
+    |> x64_test_rr64(Rax, Rax)
+    |> x64_jne(have_dpy)
+    |> x64_bind(try_def)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(5)
+    |> x64_bind(have_dpy)
+    |> sysv_abort_z64(Rax, 70, epi)
+    |> x64_mov_rr(Reg12, Rax)
+    |> x64_mov_rr(Rdi, Reg12)
+    |> x64_lea_disp(Rsi, Rsp, 24)
+    |> x64_lea_disp(Rdx, Rsp, 28)
+    |> x64_call_stub(6)
+    |> sysv_abort_z64(Rax, 71, epi)
+    |> x64_mov_imm32(Rdi, EGL_OPENGL_API)
+    |> x64_call_stub(7)
+    |> x64_mov_rr(Rdi, Reg12)
+    |> x64_lea_rip(Rsi, c_cfg)
+    |> x64_lea_disp(Rdx, Rsp, 8)
+    |> x64_mov_imm32(Rcx, 1)
+    |> x64_lea_disp(Reg8, Rsp, 16)
+    |> x64_call_stub(8)
+    |> sysv_abort_z64(Rax, 72, epi)
+    |> x64_mov_rr(Rdi, Reg12)
+    |> x64_mov_rm64(Rsi, Rsp, 8)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_lea_rip(Rcx, c_ctx)
+    |> x64_call_stub(9)
+    |> sysv_abort_z64(Rax, 73, epi)
+    |> x64_mov_rr(Reg13, Rax)
+    |> x64_mov_rr(Rdi, Reg12)
+    |> x64_mov_rm64(Rsi, Rsp, 8)
+    |> x64_lea_rip(Rdx, c_pb)
+    |> x64_call_stub(10)
+    |> sysv_abort_z64(Rax, 74, epi)
+    |> x64_mov_rr(Reg14, Rax)
+    |> x64_mov_rr(Rdi, Reg12)
+    |> x64_mov_rr(Rsi, Reg14)
+    |> x64_mov_rr(Rdx, Reg14)
+    |> x64_mov_rr(Rcx, Reg13)
+    |> x64_call_stub(11)
+    |> sysv_abort_z64(Rax, 75, epi)
+    |> x64_mov_imm32(Rdi, 0x1F01)
+    |> x64_call_stub(12)
+    |> sysv_abort_z64(Rax, 76, epi)
+    |> x64_mov_rr(Rdi, Rax)
+    |> x64_call_stub(1)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(2)
+    |> x64_mov_imm32(Rax, r_bits)
+    |> x64_movd_xmm_r32(0, Rax)
+    |> x64_mov_imm32(Rax, g_bits)
+    |> x64_movd_xmm_r32(1, Rax)
+    |> x64_mov_imm32(Rax, b_bits)
+    |> x64_movd_xmm_r32(2, Rax)
+    |> x64_mov_imm32(Rax, a_bits)
+    |> x64_movd_xmm_r32(3, Rax)
+    |> x64_call_stub(13)
+    |> x64_mov_imm32(Rdi, 0x4000)
+    |> x64_call_stub(14)
+    |> x64_call_stub(15)
+    |> x64_lea_disp(Rax, Rsp, 32)
+    |> x64_mov_mr64(Rsp, 0, Rax)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_mov_imm32(Rcx, 1)
+    |> x64_mov_imm32(Reg8, 0x1908)
+    |> x64_mov_imm32(Reg9, 0x1401)
+    |> x64_call_stub(16)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 32)
+    |> x64_mov_imm32(Rdx, 4)
+    |> x64_call_stub(3)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(epi)
+    |> sysv_epilogue(frame)
+
+  syms = [
+    "exit",
+    "puts",
+    "fflush",
+    "write",
+    "eglGetProcAddress",
+    "eglGetDisplay",
+    "eglInitialize",
+    "eglBindAPI",
+    "eglChooseConfig",
+    "eglCreateContext",
+    "eglCreatePbufferSurface",
+    "eglMakeCurrent",
+    "glGetString",
+    "glClearColor",
+    "glClear",
+    "glFinish",
+    "glReadPixels",
+  ]
+  (text, rodata) = x64_finish(b11, List.length(syms))
+  emit_elf64_dynamic(
+    False,
+    "/lib64/ld-linux-x86-64.so.2",
+    ["libc.so.6", "libEGL.so.1", "libGL.so.1"],
+    syms,
+    text,
+    rodata,
+    0,
+  )
+}
+
+fn a64_abort_nz(b: A64Asm, rt: Int, code: Int, epi: Int) -> A64Asm fails AsmError {
+  (b1, ok) = a64_label(b)
+  b1
+    |> a64_cbz32(rt, ok)
+    |> a64_imm32(Gp(0), code)
+    |> a64_b(epi)
+    |> a64_bind(ok)
+}
+
+fn a64_abort_z64(b: A64Asm, rt: Int, code: Int, epi: Int) -> A64Asm fails AsmError {
+  (b1, ok) = a64_label(b)
+  b1
+    |> a64_cbnz64(rt, ok)
+    |> a64_imm32(Gp(0), code)
+    |> a64_b(epi)
+    |> a64_bind(ok)
+}
+
+## Emits a self-signed macOS arm64 Mach-O dynamic executable calling OpenGL.framework CGL.
+pub fn emit_macos_arm64_cgl_gl_probe(r_bits: Int, g_bits: Int, b_bits: Int, a_bits: Int) -> Bytes
+  fails AsmError | LinkerError {
+  b0 = a64_new()
+  (b1, c_attrs) = a64_rodata(b0, u32s_le([73, 99, 0x3200, 96, 0]))
+  (b2, epi) = a64_label(b1)
+  (b3, fb_ok) = a64_label(b2)
+  # Frame 80B (multiple of 16): [sp+0]=arg9, 16=pix, 24=ctx, 32=npix, 36=fbo, 40=tex, 44=px(4)
+  b4 = b3
+    |> a64_stp_pre_sp(29, 30, -32)
+    |> a64_mov(Gp(29), Sp)
+    |> a64_str64(19, Sp, 16)
+    |> a64_sub_sp(64)
+    # CGLChoosePixelFormat(attrs, &pix, &npix)
+    |> a64_adrp_add(Gp(0), c_attrs)
+    |> a64_add_sp_imm(Gp(1), 16)
+    |> a64_add_sp_imm(Gp(2), 32)
+    |> a64_bl_stub(3)
+    |> a64_abort_nz(0, 10, epi)
+    # CGLCreateContext(pix, NULL, &ctx)
+    |> a64_ldr64(0, Sp, 16)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_add_sp_imm(Gp(2), 24)
+    |> a64_bl_stub(4)
+    |> a64_abort_nz(0, 11, epi)
+    # CGLSetCurrentContext(ctx)
+    |> a64_ldr64(0, Sp, 24)
+    |> a64_bl_stub(5)
+    |> a64_abort_nz(0, 12, epi)
+    # puts(glGetString(GL_RENDERER)); fflush(NULL)
+    |> a64_imm32(Gp(0), 0x1F01)
+    |> a64_bl_stub(6)
+    |> a64_abort_z64(0, 13, epi)
+    |> a64_bl_stub(0)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_bl_stub(1)
+    # FBO + RGBA8 texture (9-arg glTexImage2D with NULL at [sp+0])
+    |> a64_imm32(Gp(0), 1)
+    |> a64_add_sp_imm(Gp(1), 36)
+    |> a64_bl_stub(7)
+    |> a64_imm32(Gp(0), 0x8D40)
+    |> a64_ldr32(1, Sp, 36)
+    |> a64_bl_stub(8)
+    |> a64_imm32(Gp(0), 1)
+    |> a64_add_sp_imm(Gp(1), 40)
+    |> a64_bl_stub(9)
+    |> a64_imm32(Gp(0), 0x0DE1)
+    |> a64_ldr32(1, Sp, 40)
+    |> a64_bl_stub(10)
+    |> a64_str64(31, Sp, 0)
+    |> a64_imm32(Gp(0), 0x0DE1)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_imm32(Gp(2), 0x8058)
+    |> a64_imm32(Gp(3), 16)
+    |> a64_imm32(Gp(4), 16)
+    |> a64_imm32(Gp(5), 0)
+    |> a64_imm32(Gp(6), 0x1908)
+    |> a64_imm32(Gp(7), 0x1401)
+    |> a64_bl_stub(11)
+    |> a64_imm32(Gp(0), 0x8D40)
+    |> a64_imm32(Gp(1), 0x8CE0)
+    |> a64_imm32(Gp(2), 0x0DE1)
+    |> a64_ldr32(3, Sp, 40)
+    |> a64_imm32(Gp(4), 0)
+    |> a64_bl_stub(12)
+    |> a64_imm32(Gp(0), 0x8D40)
+    |> a64_bl_stub(13)
+    |> a64_imm32(Gp(9), 0x8CD5)
+    |> a64_cmp32_reg(0, 9)
+    |> a64_b_eq(fb_ok)
+    |> a64_imm32(Gp(0), 14)
+    |> a64_b(epi)
+    |> a64_bind(fb_ok)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_imm32(Gp(2), 16)
+    |> a64_imm32(Gp(3), 16)
+    |> a64_bl_stub(14)
+    |> a64_f32_imm(0, r_bits)
+    |> a64_f32_imm(1, g_bits)
+    |> a64_f32_imm(2, b_bits)
+    |> a64_f32_imm(3, a_bits)
+    |> a64_bl_stub(15)
+    |> a64_imm32(Gp(0), 0x4000)
+    |> a64_bl_stub(16)
+    |> a64_bl_stub(17)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_imm32(Gp(1), 0)
+    |> a64_imm32(Gp(2), 1)
+    |> a64_imm32(Gp(3), 1)
+    |> a64_imm32(Gp(4), 0x1908)
+    |> a64_imm32(Gp(5), 0x1401)
+    |> a64_add_sp_imm(Gp(6), 44)
+    |> a64_bl_stub(18)
+    |> a64_imm32(Gp(0), 1)
+    |> a64_add_sp_imm(Gp(1), 44)
+    |> a64_imm32(Gp(2), 4)
+    |> a64_bl_stub(2)
+    |> a64_imm32(Gp(0), 0)
+    |> a64_bind(epi)
+    |> a64_add_sp(64)
+    |> a64_ldr64(19, Sp, 16)
+    |> a64_ldp_post_sp(29, 30, 32)
+    |> a64_ret()
+
+  gl_syms = [
+    "CGLChoosePixelFormat",
+    "CGLCreateContext",
+    "CGLSetCurrentContext",
+    "glGetString",
+    "glGenFramebuffers",
+    "glBindFramebuffer",
+    "glGenTextures",
+    "glBindTexture",
+    "glTexImage2D",
+    "glFramebufferTexture2D",
+    "glCheckFramebufferStatus",
+    "glViewport",
+    "glClearColor",
+    "glClear",
+    "glFinish",
+    "glReadPixels",
+  ]
+  (text, rodata) = a64_finish(b4, 3 + List.length(gl_syms))
+  emit_macho_dynamic(
+    True,
+    text,
+    rodata,
+    0,
+    "emela_cabi_cgl_arm64",
+    [
+      Dylib("/usr/lib/libSystem.B.dylib", ["puts", "fflush", "write"]),
+      Dylib("/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL", gl_syms),
+    ],
+    [],
+  )
+}
+
+## Emits a self-signed macOS x86_64 Mach-O dynamic executable calling OpenGL.framework CGL.
+pub fn emit_macos_x64_cgl_gl_probe(r_bits: Int, g_bits: Int, b_bits: Int, a_bits: Int) -> Bytes
+  fails AsmError | LinkerError {
+  b0 = x64_new()
+  (b1, c_attrs) = x64_rodata(b0, u32s_le([73, 99, 0x3200, 96, 0]))
+  (b2, epi) = x64_label(b1)
+  (b3, fb_ok) = x64_label(b2)
+  # Frame 88B (8 + 48 + 88 = 144, 16B aligned): [rsp+0..24]=stack args, 32=pix, 40=ctx, 48=npix, 52=fbo, 56=tex, 60=px(4)
+  frame = 88
+  emit_macos_x64_cgl_body(b3, c_attrs, epi, fb_ok, frame, r_bits, g_bits, b_bits, a_bits)
+}
+
+fn sysv_abort_nz32(b: X64Asm, reg: X64Reg, code: Int, epi: Int) -> X64Asm {
+  (b1, ok) = x64_label(b)
+  b1
+    |> x64_test_rr32(reg, reg)
+    |> x64_je(ok)
+    |> x64_mov_imm32(Rax, code)
+    |> x64_jmp(epi)
+    |> x64_bind(ok)
+}
+
+fn emit_macos_x64_cgl_body(
+  b0: X64Asm,
+  c_attrs: Int,
+  epi: Int,
+  fb_ok: Int,
+  frame: Int,
+  r_bits: Int,
+  g_bits: Int,
+  b_bits: Int,
+  a_bits: Int,
+) -> Bytes fails AsmError | LinkerError {
+  b1 = sysv_prologue(b0, frame)
+  b2 = b1
+    |> sysv_zero_frame(0, 64)
+    |> x64_lea_rip(Rdi, c_attrs)
+    |> x64_lea_disp(Rsi, Rsp, 32)
+    |> x64_lea_disp(Rdx, Rsp, 48)
+    |> x64_call_stub(3)
+    |> sysv_abort_nz32(Rax, 10, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 32)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_lea_disp(Rdx, Rsp, 40)
+    |> x64_call_stub(4)
+    |> sysv_abort_nz32(Rax, 11, epi)
+    |> x64_mov_rm64(Rdi, Rsp, 40)
+    |> x64_call_stub(5)
+    |> sysv_abort_nz32(Rax, 12, epi)
+    |> x64_mov_imm32(Rdi, 0x1F01)
+    |> x64_call_stub(6)
+    |> sysv_abort_z64(Rax, 13, epi)
+    |> x64_mov_rr(Rdi, Rax)
+    |> x64_call_stub(0)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(1)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 52)
+    |> x64_call_stub(7)
+    |> x64_mov_imm32(Rdi, 0x8D40)
+    |> x64_mov_rm32(Rsi, Rsp, 52)
+    |> x64_call_stub(8)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 56)
+    |> x64_call_stub(9)
+    |> x64_mov_imm32(Rdi, 0x0DE1)
+    |> x64_mov_rm32(Rsi, Rsp, 56)
+    |> x64_call_stub(10)
+    # 9-arg glTexImage2D: arg6=[rsp+0]=GL_RGBA, arg7=[rsp+8]=GL_UNSIGNED_BYTE, arg8=[rsp+16]=NULL
+    |> x64_mov_imm32(Rax, 0x1908)
+    |> x64_mov_mr64(Rsp, 0, Rax)
+    |> x64_mov_imm32(Rax, 0x1401)
+    |> x64_mov_mr64(Rsp, 8, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 16, Rax)
+    |> x64_mov_imm32(Rdi, 0x0DE1)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, 0x8058)
+    |> x64_mov_imm32(Rcx, 16)
+    |> x64_mov_imm32(Reg8, 16)
+    |> x64_xor_rr32(Reg9, Reg9)
+    |> x64_call_stub(11)
+    |> x64_mov_imm32(Rdi, 0x8D40)
+    |> x64_mov_imm32(Rsi, 0x8CE0)
+    |> x64_mov_imm32(Rdx, 0x0DE1)
+    |> x64_mov_rm32(Rcx, Rsp, 56)
+    |> x64_xor_rr32(Reg8, Reg8)
+    |> x64_call_stub(12)
+    |> x64_mov_imm32(Rdi, 0x8D40)
+    |> x64_call_stub(13)
+    |> x64_cmp_r32_imm(Rax, 0x8CD5)
+    |> x64_je(fb_ok)
+    |> x64_mov_imm32(Rax, 14)
+    |> x64_jmp(epi)
+    |> x64_bind(fb_ok)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, 16)
+    |> x64_mov_imm32(Rcx, 16)
+    |> x64_call_stub(14)
+    |> x64_mov_imm32(Rax, r_bits)
+    |> x64_movd_xmm_r32(0, Rax)
+    |> x64_mov_imm32(Rax, g_bits)
+    |> x64_movd_xmm_r32(1, Rax)
+    |> x64_mov_imm32(Rax, b_bits)
+    |> x64_movd_xmm_r32(2, Rax)
+    |> x64_mov_imm32(Rax, a_bits)
+    |> x64_movd_xmm_r32(3, Rax)
+    |> x64_call_stub(15)
+    |> x64_mov_imm32(Rdi, 0x4000)
+    |> x64_call_stub(16)
+    |> x64_call_stub(17)
+    |> x64_lea_disp(Rax, Rsp, 60)
+    |> x64_mov_mr64(Rsp, 0, Rax)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_mov_imm32(Rdx, 1)
+    |> x64_mov_imm32(Rcx, 1)
+    |> x64_mov_imm32(Reg8, 0x1908)
+    |> x64_mov_imm32(Reg9, 0x1401)
+    |> x64_call_stub(18)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 60)
+    |> x64_mov_imm32(Rdx, 4)
+    |> x64_call_stub(2)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(epi)
+    |> sysv_epilogue(frame)
+
+  gl_syms = [
+    "CGLChoosePixelFormat",
+    "CGLCreateContext",
+    "CGLSetCurrentContext",
+    "glGetString",
+    "glGenFramebuffers",
+    "glBindFramebuffer",
+    "glGenTextures",
+    "glBindTexture",
+    "glTexImage2D",
+    "glFramebufferTexture2D",
+    "glCheckFramebufferStatus",
+    "glViewport",
+    "glClearColor",
+    "glClear",
+    "glFinish",
+    "glReadPixels",
+  ]
+  (text, rodata) = x64_finish(b2, 3 + List.length(gl_syms))
+  emit_macho_dynamic(
+    False,
+    text,
+    rodata,
+    0,
+    "emela_cabi_cgl_x64",
+    [
+      Dylib("/usr/lib/libSystem.B.dylib", ["puts", "fflush", "write"]),
+      Dylib("/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL", gl_syms),
+    ],
+    [],
+  )
+}
+
+fn win64_fail_nz(b: X64Asm, exit_slot: Int, code: Int) -> X64Asm {
+  (b1, ok) = x64_label(b)
+  b1
+    |> x64_test_rr32(Rax, Rax)
+    |> x64_je(ok)
+    |> x64_mov_imm32(Rcx, code)
+    |> x64_call_iat(0x1000, exit_slot)
+    |> x64_bind(ok)
+}
+
+fn win64_write(b: X64Asm, write_slot: Int, buf_reg: X64Reg, len_reg: X64Reg) -> X64Asm {
+  b
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_rr(Rcx, Reg12)
+    |> x64_mov_rr(Rdx, buf_reg)
+    |> x64_mov_rr32(Reg8, len_reg)
+    |> x64_lea_disp(Reg9, Rsp, 0x60)
+    |> x64_call_iat(0x1000, write_slot)
+}
+
+fn win64_u32_hex(b: X64Asm, lut_lbl: Int) -> X64Asm fails AsmError {
+  b0 = x64_lea_rip(b, Reg10, lut_lbl)
+  List.fold(List.range(0, 8), b0, |acc, i| {
+    acc
+      |> x64_mov_rr32(Rax, Reg15)
+      |> x64_shr_r32_imm8(Rax, (7 - i) * 4)
+      |> x64_and_r32_imm8(Rax, 0x0F)
+      |> x64_movzx_r64_m8_idx(Rax, Reg10, Rax)
+      |> x64_mov_imm32(Reg11, i)
+      |> x64_mov_m8_idx_r(Rsi, Reg11, Rax)
+  })
+}
+
+## Emits a standalone Windows x86_64 PE32+ binary linking KERNEL32.DLL + NVCUDA.DLL,
+## compiling inline PTX 7.0 `mul3_add7` on the GPU and printing device name + 64 u32s in hex.
+pub fn emit_windows_x64_cuda_probe() -> Bytes fails AsmError | LinkerError {
+  ptx = String.concat(
+    [
+      ".version 7.0\n.target sm_50\n.address_size 64\n",
+      ".visible .entry mul3_add7(.param .u64 ptr) {\n",
+      "    .reg .u32 %r<6>;\n    .reg .u64 %rd<4>;\n",
+      "    ld.param.u64 %rd1, [ptr];\n",
+      "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n    mov.u32 %r3, %tid.x;\n",
+      "    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+      "    cvt.u64.u32 %rd2, %r1;\n    shl.b64 %rd2, %rd2, 2;\n    add.u64 %rd3, %rd1, %rd2;\n",
+      "    ld.global.u32 %r4, [%rd3];\n    mad.lo.u32 %r5, %r4, 3, 7;\n    st.global.u32 [%rd3], %r5;\n    ret;\n}\n",
+    ],
+  )
+  # IAT layout at rdata_rva=0x2000: KERNEL32 (0x2000, 0x2008, 0x2010, NULL@0x2018), NVCUDA (0x2020..0x2070)
+  s_getstd = 0x2000
+  s_write = 0x2008
+  s_exit = 0x2010
+  s_init = 0x2020
+  s_dget = 0x2028
+  s_dname = 0x2030
+  s_ctx = 0x2038
+  s_mod = 0x2040
+  s_fn = 0x2048
+  s_alloc = 0x2050
+  s_htod = 0x2058
+  s_launch = 0x2060
+  s_sync = 0x2068
+  s_dtoh = 0x2070
+
+  b0 = x64_new()
+  (b1, c_ptx) = x64_rodata(b0, cstr_bytes(ptx))
+  (b2, c_kname) = x64_rodata(b1, cstr_bytes("mul3_add7"))
+  (b3, c_hex) = x64_rodata(b2, Bytes.encode_utf8("0123456789ABCDEF"))
+  (b4, c_nl) = x64_rodata(b3, bytes_of([10]))
+  (b5, c_in) = x64_rodata(b4, u32s_le(List.map(List.range(0, 64), |i| i + 10)))
+  (b6, sl_lp) = x64_label(b5)
+  (b7, sl_dn) = x64_label(b6)
+  (b8, hex_lp) = x64_label(b7)
+
+  frame = 0x468
+  x64_check_frame_align(8, frame)
+  b9 = b8
+    |> x64_push(Rbp)
+    |> x64_push(Rbx)
+    |> x64_push(Rdi)
+    |> x64_push(Rsi)
+    |> x64_push(Reg12)
+    |> x64_push(Reg13)
+    |> x64_push(Reg14)
+    |> x64_push(Reg15)
+    |> x64_sub_rsp(frame)
+    |> x64_mov_imm32(Rcx, -11)
+    |> x64_call_iat(0x1000, s_getstd)
+    |> x64_mov_rr(Reg12, Rax)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_iat(0x1000, s_init)
+    |> win64_fail_nz(s_exit, 10)
+    |> x64_lea_disp(Rcx, Rsp, 0x64)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_call_iat(0x1000, s_dget)
+    |> win64_fail_nz(s_exit, 11)
+    |> x64_lea_disp(Rcx, Rsp, 0x90)
+    |> x64_mov_imm32(Rdx, 128)
+    |> x64_mov_rm32(Reg8, Rsp, 0x64)
+    |> x64_call_iat(0x1000, s_dname)
+    |> win64_fail_nz(s_exit, 12)
+    |> x64_lea_disp(Rcx, Rsp, 0x68)
+    |> x64_xor_rr32(Rdx, Rdx)
+    |> x64_mov_rm32(Reg8, Rsp, 0x64)
+    |> x64_call_iat(0x1000, s_ctx)
+    |> win64_fail_nz(s_exit, 13)
+    |> x64_lea_disp(Rcx, Rsp, 0x70)
+    |> x64_lea_rip(Rdx, c_ptx)
+    |> x64_call_iat(0x1000, s_mod)
+    |> win64_fail_nz(s_exit, 14)
+    |> x64_lea_disp(Rcx, Rsp, 0x78)
+    |> x64_mov_rm64(Rdx, Rsp, 0x70)
+    |> x64_lea_rip(Reg8, c_kname)
+    |> x64_call_iat(0x1000, s_fn)
+    |> win64_fail_nz(s_exit, 15)
+    |> x64_lea_disp(Rcx, Rsp, 0x80)
+    |> x64_mov_imm64(Rdx, 256, 0)
+    |> x64_call_iat(0x1000, s_alloc)
+    |> win64_fail_nz(s_exit, 16)
+    |> x64_mov_rm64(Rcx, Rsp, 0x80)
+    |> x64_lea_rip(Rdx, c_in)
+    |> x64_mov_imm64(Reg8, 256, 0)
+    |> x64_call_iat(0x1000, s_htod)
+    |> win64_fail_nz(s_exit, 17)
+    # 11-arg cuLaunchKernel (7 stack args starting strictly at [rsp+0x20]!)
+    |> x64_lea_disp(Rax, Rsp, 0x80)
+    |> x64_mov_mr64(Rsp, 0x88, Rax)
+    |> x64_mov_imm64(Rax, 1, 0)
+    |> x64_mov_mr64(Rsp, 0x20, Rax)
+    |> x64_mov_mr64(Rsp, 0x28, Rax)
+    |> x64_mov_mr64(Rsp, 0x30, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x38, Rax)
+    |> x64_mov_mr64(Rsp, 0x40, Rax)
+    |> x64_lea_disp(Rax, Rsp, 0x88)
+    |> x64_mov_mr64(Rsp, 0x48, Rax)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_mov_mr64(Rsp, 0x50, Rax)
+    |> x64_mov_rm64(Rcx, Rsp, 0x78)
+    |> x64_mov_imm32(Rdx, 64)
+    |> x64_mov_imm32(Reg8, 1)
+    |> x64_mov_imm32(Reg9, 1)
+    |> x64_call_iat(0x1000, s_launch)
+    |> win64_fail_nz(s_exit, 18)
+    |> x64_call_iat(0x1000, s_sync)
+    |> win64_fail_nz(s_exit, 19)
+    |> x64_lea_disp(Rcx, Rsp, 0x110)
+    |> x64_mov_rm64(Rdx, Rsp, 0x80)
+    |> x64_mov_imm64(Reg8, 256, 0)
+    |> x64_call_iat(0x1000, s_dtoh)
+    |> win64_fail_nz(s_exit, 20)
+    # strlen(name) at [rsp+0x90]
+    |> x64_lea_disp(Rdi, Rsp, 0x90)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(sl_lp)
+    |> x64_movzx_r64_m8_idx(Reg10, Rdi, Rax)
+    |> x64_test_rr32(Reg10, Reg10)
+    |> x64_je(sl_dn)
+    |> x64_add_r32_imm8(Rax, 1)
+    |> x64_jmp(sl_lp)
+    |> x64_bind(sl_dn)
+    |> x64_mov_rr32(Reg13, Rax)
+    |> win64_write(s_write, Rdi, Reg13)
+    |> x64_lea_rip(Rdi, c_nl)
+    |> x64_mov_imm32(Reg13, 1)
+    |> win64_write(s_write, Rdi, Reg13)
+    # Emit 64 u32s in uppercase hex
+    |> x64_xor_rr32(Reg14, Reg14)
+    |> x64_bind(hex_lp)
+    |> x64_lea_disp(Rdi, Rsp, 0x110)
+    |> x64_mov_rr(Rax, Reg14)
+    |> x64_shl_r64_imm8(Rax, 2)
+    |> x64_add_rr64(Rdi, Rax)
+    |> x64_mov_rm32(Reg15, Rdi, 0)
+    |> x64_lea_disp(Rsi, Rsp, 0x210)
+    |> x64_mov_rr(Rax, Reg14)
+    |> x64_shl_r64_imm8(Rax, 3)
+    |> x64_add_rr64(Rsi, Rax)
+    |> win64_u32_hex(c_hex)
+    |> x64_add_r32_imm8(Reg14, 1)
+    |> x64_cmp_r32_imm(Reg14, 64)
+    |> x64_jl(hex_lp)
+    |> x64_lea_disp(Rdi, Rsp, 0x210)
+    |> x64_mov_imm32(Reg13, 512)
+    |> win64_write(s_write, Rdi, Reg13)
+    |> x64_xor_rr32(Rcx, Rcx)
+    |> x64_call_iat(0x1000, s_exit)
+
+  (text, rodata) = x64_finish(b9, 0)
+  full_text = Bytes.concat([text, rodata])
+  if Bytes.size(full_text) > 0x1000 {
+    fail LinkerError(
+      "PE_TEXT_OVERFLOW",
+      "CUDA probe exceeded single 4 KiB .text page (rdata_rva assumption 0x2000)",
+    )
+  }
+  emit_pe32_plus(
+    full_text,
+    0,
+    [
+      Dll("KERNEL32.DLL", ["GetStdHandle", "WriteFile", "ExitProcess"]),
+      Dll(
+        "NVCUDA.DLL",
+        [
+          "cuInit",
+          "cuDeviceGet",
+          "cuDeviceGetName",
+          "cuCtxCreate_v2",
+          "cuModuleLoadData",
+          "cuModuleGetFunction",
+          "cuMemAlloc_v2",
+          "cuMemcpyHtoD_v2",
+          "cuLaunchKernel",
+          "cuCtxSynchronize",
+          "cuMemcpyDtoH_v2",
+        ],
+      ),
+    ],
+  )
+}
+
+## Emits a standalone Linux x86_64 ELF64 binary linking libc.so.6 and libamdhip64.so.5.
+## Queries ROCm HIP version/device count/name and verifies a 256-byte HtoD+DtoH GPU memcpy roundtrip.
+pub fn emit_linux_x64_rocm_hip_probe() -> Bytes fails AsmError | LinkerError {
+  b0 = x64_new()
+  (b1, c_fmt) = x64_rodata(b0, cstr_bytes("hip_ver=%d count=%d device=%s"))
+  (b2, c_none) = x64_rodata(b1, cstr_bytes("none"))
+  (b3, c_in) = x64_rodata(b2, u32s_le(List.map(List.range(0, 64), |i| i * 3 + 7)))
+  (b4, main_lbl) = x64_label(b3)
+  (b5, no_dev) = x64_label(b4)
+  (b6, do_print) = x64_label(b5)
+  (b7, epi) = x64_label(b6)
+
+  # Stubs: 0=exit, 1=snprintf, 2=puts, 3=fflush, 4=write,
+  #        5=hipRuntimeGetVersion, 6=hipGetDeviceCount, 7=hipGetDeviceProperties,
+  #        8=hipMalloc, 9=hipMemcpy, 10=hipFree
+  # Frame 4632B (8 + 48 + 4632 = 4688, 16B aligned):
+  # [rsp+0]=ver(4), 4=count(4), 8=dptr(8), 16..272=host_out(256), 272..528=msg(256), 528..4624=props(4096)
+  frame = 4632
+  b8 = b7
+    |> x64_call_lbl(main_lbl)
+    |> x64_mov_rr32(Rdi, Rax)
+    |> x64_call_stub(0)
+    |> x64_bind(main_lbl)
+  b9 = sysv_prologue(b8, frame)
+  b10 = b9
+    |> sysv_zero_frame(0, 16)
+    |> x64_lea_disp(Rdi, Rsp, 0)
+    |> x64_call_stub(5)
+    |> sysv_abort_nz32(Rax, 80, epi)
+    |> x64_lea_disp(Rdi, Rsp, 4)
+    |> x64_call_stub(6)
+    |> sysv_abort_nz32(Rax, 81, epi)
+    |> x64_mov_rm32(Rax, Rsp, 4)
+    |> x64_test_rr32(Rax, Rax)
+    |> x64_je(no_dev)
+    # hipGetDeviceProperties(&props, 0)
+    |> x64_lea_disp(Rdi, Rsp, 528)
+    |> x64_xor_rr32(Rsi, Rsi)
+    |> x64_call_stub(7)
+    |> sysv_abort_nz32(Rax, 82, epi)
+    # hipMalloc(&dptr, 256)
+    |> x64_lea_disp(Rdi, Rsp, 8)
+    |> x64_mov_imm64(Rsi, 256, 0)
+    |> x64_call_stub(8)
+    |> sysv_abort_nz32(Rax, 83, epi)
+    # hipMemcpy(dptr, c_in, 256, hipMemcpyHostToDevice=1)
+    |> x64_mov_rm64(Rdi, Rsp, 8)
+    |> x64_lea_rip(Rsi, c_in)
+    |> x64_mov_imm64(Rdx, 256, 0)
+    |> x64_mov_imm32(Rcx, 1)
+    |> x64_call_stub(9)
+    |> sysv_abort_nz32(Rax, 84, epi)
+    # hipMemcpy(host_out, dptr, 256, hipMemcpyDeviceToHost=2)
+    |> x64_lea_disp(Rdi, Rsp, 16)
+    |> x64_mov_rm64(Rsi, Rsp, 8)
+    |> x64_mov_imm64(Rdx, 256, 0)
+    |> x64_mov_imm32(Rcx, 2)
+    |> x64_call_stub(9)
+    |> sysv_abort_nz32(Rax, 85, epi)
+    # hipFree(dptr)
+    |> x64_mov_rm64(Rdi, Rsp, 8)
+    |> x64_call_stub(10)
+    |> x64_lea_disp(Reg12, Rsp, 528)
+    |> x64_jmp(do_print)
+    |> x64_bind(no_dev)
+    |> x64_lea_rip(Reg12, c_none)
+    |> x64_bind(do_print)
+    # snprintf(msg, 256, fmt, ver, count, dev_name) with al=0 (explicit SysV variadic contract!)
+    |> x64_lea_disp(Rdi, Rsp, 272)
+    |> x64_mov_imm64(Rsi, 256, 0)
+    |> x64_lea_rip(Rdx, c_fmt)
+    |> x64_mov_rm32(Rcx, Rsp, 0)
+    |> x64_mov_rm32(Reg8, Rsp, 4)
+    |> x64_mov_rr(Reg9, Reg12)
+    |> x64_mov_al_imm8(0)
+    |> x64_call_stub(1)
+    |> x64_lea_disp(Rdi, Rsp, 272)
+    |> x64_call_stub(2)
+    |> x64_xor_rr32(Rdi, Rdi)
+    |> x64_call_stub(3)
+    # Emit 256-byte roundtrip payload if count > 0
+    |> x64_mov_rm32(Rax, Rsp, 4)
+    |> x64_test_rr32(Rax, Rax)
+    |> x64_je(epi)
+    |> x64_mov_imm32(Rdi, 1)
+    |> x64_lea_disp(Rsi, Rsp, 16)
+    |> x64_mov_imm32(Rdx, 256)
+    |> x64_call_stub(4)
+    |> x64_xor_rr32(Rax, Rax)
+    |> x64_bind(epi)
+    |> sysv_epilogue(frame)
+
+  syms = [
+    "exit",
+    "snprintf",
+    "puts",
+    "fflush",
+    "write",
+    "hipRuntimeGetVersion",
+    "hipGetDeviceCount",
+    "hipGetDeviceProperties",
+    "hipMalloc",
+    "hipMemcpy",
+    "hipFree",
+  ]
+  (text, rodata) = x64_finish(b10, List.length(syms))
+  emit_elf64_dynamic(
+    False,
+    "/lib64/ld-linux-x86-64.so.2",
+    ["libc.so.6", "libamdhip64.so.5"],
+    syms,
+    text,
+    rodata,
+    0,
+  )
+}

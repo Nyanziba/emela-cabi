@@ -1,0 +1,174 @@
+# Target ABI descriptions for macOS, Linux, and Windows (arm64 and x86_64).
+
+pub enum Target {
+  MacOsArm64
+  MacOsX64
+  LinuxX64
+  LinuxAarch64
+  WindowsX64
+} derive Eq, Ord, Show
+
+pub enum VarargAbi {
+  DarwinStackSpill
+  SysVAmd64AlCount
+  LinuxAarch64Regs
+  Win64DualSlot
+} derive Eq, Show
+
+pub enum StructPassAbi {
+  Aapcs64Hfa
+  SysVEightbyte
+  Win64Pow2Only
+} derive Eq, Show
+
+pub type AbiSpec(
+  target: Target,
+  is_arm64: Bool,
+  is_darwin: Bool,
+  is_windows: Bool,
+  stack_align: Int,
+  ptr_size: Int,
+  c_long_size: Int,
+  shadow_space: Int,
+  red_zone: Int,
+  gpr_arg_count: Int,
+  fpr_arg_count: Int,
+  darwin_subword_stack_pack: Bool,
+  symbol_prefix: String,
+  callee_saved_fpr_lo: Int,
+  callee_saved_fpr_hi: Int,
+  has_reserved_x18: Bool,
+  segment_align: Int,
+  vararg_abi: VarargAbi,
+  struct_abi: StructPassAbi,
+) derive Eq, Show
+
+pub fn abi_of(target: Target) -> AbiSpec {
+  target match {
+    MacOsArm64 -> AbiSpec(
+      target: MacOsArm64,
+      is_arm64: True,
+      is_darwin: True,
+      is_windows: False,
+      stack_align: 16,
+      ptr_size: 8,
+      c_long_size: 8,
+      shadow_space: 0,
+      red_zone: 128,
+      gpr_arg_count: 8,
+      fpr_arg_count: 8,
+      darwin_subword_stack_pack: True,
+      symbol_prefix: "_",
+      callee_saved_fpr_lo: 8,
+      callee_saved_fpr_hi: 15,
+      has_reserved_x18: True,
+      segment_align: 0x4000,
+      vararg_abi: DarwinStackSpill,
+      struct_abi: Aapcs64Hfa,
+    )
+    MacOsX64 -> AbiSpec(
+      target: MacOsX64,
+      is_arm64: False,
+      is_darwin: True,
+      is_windows: False,
+      stack_align: 16,
+      ptr_size: 8,
+      c_long_size: 8,
+      shadow_space: 0,
+      red_zone: 128,
+      gpr_arg_count: 6,
+      fpr_arg_count: 8,
+      darwin_subword_stack_pack: False,
+      symbol_prefix: "_",
+      callee_saved_fpr_lo: 0,
+      callee_saved_fpr_hi: -1,
+      has_reserved_x18: False,
+      segment_align: 0x1000,
+      vararg_abi: SysVAmd64AlCount,
+      struct_abi: SysVEightbyte,
+    )
+    LinuxX64 -> AbiSpec(
+      target: LinuxX64,
+      is_arm64: False,
+      is_darwin: False,
+      is_windows: False,
+      stack_align: 16,
+      ptr_size: 8,
+      c_long_size: 8,
+      shadow_space: 0,
+      red_zone: 128,
+      gpr_arg_count: 6,
+      fpr_arg_count: 8,
+      darwin_subword_stack_pack: False,
+      symbol_prefix: "",
+      callee_saved_fpr_lo: 0,
+      callee_saved_fpr_hi: -1,
+      has_reserved_x18: False,
+      segment_align: 0x1000,
+      vararg_abi: SysVAmd64AlCount,
+      struct_abi: SysVEightbyte,
+    )
+    LinuxAarch64 -> AbiSpec(
+      target: LinuxAarch64,
+      is_arm64: True,
+      is_darwin: False,
+      is_windows: False,
+      stack_align: 16,
+      ptr_size: 8,
+      c_long_size: 8,
+      shadow_space: 0,
+      red_zone: 0,
+      gpr_arg_count: 8,
+      fpr_arg_count: 8,
+      darwin_subword_stack_pack: False,
+      symbol_prefix: "",
+      callee_saved_fpr_lo: 8,
+      callee_saved_fpr_hi: 15,
+      has_reserved_x18: False,
+      segment_align: 0x10000,
+      vararg_abi: LinuxAarch64Regs,
+      struct_abi: Aapcs64Hfa,
+    )
+    WindowsX64 -> AbiSpec(
+      target: WindowsX64,
+      is_arm64: False,
+      is_darwin: False,
+      is_windows: True,
+      stack_align: 16,
+      ptr_size: 8,
+      c_long_size: 4,
+      shadow_space: 32,
+      red_zone: 0,
+      gpr_arg_count: 4,
+      fpr_arg_count: 4,
+      darwin_subword_stack_pack: False,
+      symbol_prefix: "",
+      callee_saved_fpr_lo: 6,
+      callee_saved_fpr_hi: 15,
+      has_reserved_x18: False,
+      segment_align: 0x1000,
+      vararg_abi: Win64DualSlot,
+      struct_abi: Win64Pow2Only,
+    )
+  }
+}
+
+pub fn default_interp(target: Target) -> String {
+  target match {
+    LinuxX64     -> "/lib64/ld-linux-x86-64.so.2"
+    LinuxAarch64 -> "/lib/ld-linux-aarch64.so.1"
+    MacOsArm64   -> "/usr/lib/dyld"
+    MacOsX64     -> "/usr/lib/dyld"
+    WindowsX64   -> ""
+  }
+}
+
+pub fn default_libc(target: Target) -> String {
+  target match {
+    MacOsArm64   -> "/usr/lib/libSystem.B.dylib"
+    MacOsX64     -> "/usr/lib/libSystem.B.dylib"
+    LinuxX64     -> "libc.so.6"
+    LinuxAarch64 -> "libc.so.6"
+    WindowsX64   -> "KERNEL32.DLL"
+  }
+}

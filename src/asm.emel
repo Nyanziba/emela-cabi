@@ -1,0 +1,1030 @@
+# Checked pure-Emela AArch64 and x86_64 assembler with label/rodata layout.
+# Separates AArch64 SP from XZR statically and checks alignment, offsets, and branch ranges.
+
+import Std.Bytes.{Bytes}
+import Std.Map.{Map}
+
+pub error AsmError(code: String, detail: String) derive Eq, Show
+
+# ---- Shared byte helpers (32-bit Int safe) ----
+
+pub fn u32(hi: Int, lo: Int) -> Int {
+  Int.bit_or(Int.shift_left(hi, 16), lo)
+}
+
+pub fn little32(n: Int) -> List[Int] {
+  [
+    Int.bit_and(n, 255),
+    Int.bit_and(Int.shift_right_unsigned(n, 8), 255),
+    Int.bit_and(Int.shift_right_unsigned(n, 16), 255),
+    Int.shift_right_unsigned(n, 24),
+  ]
+}
+
+pub fn big32(n: Int) -> List[Int] {
+  [
+    Int.shift_right_unsigned(n, 24),
+    Int.bit_and(Int.shift_right_unsigned(n, 16), 255),
+    Int.bit_and(Int.shift_right_unsigned(n, 8), 255),
+    Int.bit_and(n, 255),
+  ]
+}
+
+pub fn u16_le(n: Int) -> List[Int] {
+  [Int.bit_and(n, 255), Int.bit_and(Int.shift_right_unsigned(n, 8), 255)]
+}
+
+pub fn bytes_of(values: List[Int]) -> Bytes {
+  Bytes.from_list(values) |> Option.or(Bytes.empty())
+}
+
+pub fn u32s_le(ws: List[Int]) -> Bytes {
+  bytes_of(List.flat_map(ws, little32))
+}
+
+pub fn u32s_be(ws: List[Int]) -> Bytes {
+  bytes_of(List.flat_map(ws, big32))
+}
+
+pub fn zeros(n: Int) -> Bytes {
+  if n <= 0 { Bytes.empty() } else { bytes_of(List.map(List.range(0, n), |_| 0)) }
+}
+
+pub fn round_up_unsafe(n: Int, to: Int) -> Int {
+  (n + to - 1) / to * to
+}
+
+pub fn pad_to(b: Bytes, total: Int) -> Bytes {
+  pad = total - Bytes.size(b)
+  if pad <= 0 { b } else { Bytes.concat([b, zeros(pad)]) }
+}
+
+pub fn align_bytes(b: Bytes, to: Int) -> Bytes {
+  pad_to(b, round_up_unsafe(Bytes.size(b), to))
+}
+
+pub fn cstr_bytes(s: String) -> Bytes {
+  Bytes.concat([Bytes.encode_utf8(s), zeros(1)])
+}
+
+pub fn fixed_str(s: String, size: Int) -> Bytes {
+  b = Bytes.encode_utf8(s)
+  Bytes.concat([b, zeros(size - Bytes.size(b))])
+}
+
+pub fn byte_at(b: Bytes, i: Int) -> Int {
+  Bytes.get(b, i) |> Option.or(0)
+}
+
+pub fn read_u16_le(b: Bytes, i: Int) -> Int {
+  byte_at(b, i) + Int.shift_left(byte_at(b, i + 1), 8)
+}
+
+pub fn read_u32_le(b: Bytes, i: Int) -> Int {
+  Int.bit_or(
+    Int.bit_or(byte_at(b, i), Int.shift_left(byte_at(b, i + 1), 8)),
+    Int.bit_or(Int.shift_left(byte_at(b, i + 2), 16), Int.shift_left(byte_at(b, i + 3), 24)),
+  )
+}
+
+pub fn read_u32_be(b: Bytes, i: Int) -> Int {
+  Int.bit_or(
+    Int.bit_or(Int.shift_left(byte_at(b, i), 24), Int.shift_left(byte_at(b, i + 1), 16)),
+    Int.bit_or(Int.shift_left(byte_at(b, i + 2), 8), byte_at(b, i + 3)),
+  )
+}
+
+# ---- Checked AArch64 register model (SP cannot masquerade as XZR) ----
+
+pub enum A64Reg {
+  Gp(Int)
+  Sp
+  Xzr
+} derive Eq, Show
+
+fn check_a64_gp(r: A64Reg) -> Int fails AsmError {
+  r match {
+    Gp(n) -> {
+      if n < 0 || n > 30 {
+        fail AsmError("A64_BAD_REG", "general-purpose register must be 0..=30, got #{n}")
+      }
+      n
+    }
+    Sp -> fail AsmError(
+      "A64_SP_AS_GP",
+      "SP cannot be passed where a general-purpose register is expected",
+    )
+    Xzr -> fail AsmError("A64_XZR_AS_GP", "use explicit Xzr helper instead of GP encoding")
+  }
+}
+
+pub fn a64_code_sp_vs_xzr(use_sp: Bool, rd: Int) -> Int fails AsmError {
+  if rd < 0 || rd > 30 { fail AsmError("A64_BAD_REG", "rd out of range: #{rd}") }
+  if use_sp {
+    # ADD Xd, SP, #0 (reads SP, not XZR)
+    Int.bit_or(u32(0x9100, 0x03E0), rd)
+  } else {
+    # ORR Xd, XZR, XZR (yields constant 0)
+    Int.bit_or(u32(0xAA1F, 0x03E0), rd)
+  }
+}
+
+pub fn a64_check_adrp_delta(from_off: Int, to_off: Int) -> Int fails AsmError {
+  delta = to_off / 4096 - from_off / 4096
+  if delta < -1048576 || delta >= 1048576 {
+    fail AsmError("A64_ADRP_RANGE", "ADRP page delta #{delta} exceeds signed 21-bit limit")
+  }
+  delta
+}
+
+pub fn a64_encode_adrp(rd: Int, delta_pages: Int) -> Int fails AsmError {
+  if rd < 0 || rd > 30 { fail AsmError("A64_BAD_REG", "rd out of range: #{rd}") }
+  if delta_pages < -1048576 || delta_pages >= 1048576 {
+    fail AsmError("A64_ADRP_RANGE", "ADRP page delta #{delta_pages} out of range")
+  }
+  immlo = Int.shift_left(Int.bit_and(delta_pages, 3), 29)
+  immhi = Int.shift_left(Int.bit_and(Int.shift_right_unsigned(delta_pages, 2), 0x7FFFF), 5)
+  Int.bit_or(Int.bit_or(u32(0x9000, 0x0000), immlo), Int.bit_or(immhi, rd))
+}
+
+pub fn a64_encode_ldr64(rt: Int, rn: Int, off: Int) -> Int fails AsmError {
+  if rt < 0 || rt > 31 || rn < 0 || rn > 31 {
+    fail AsmError("A64_BAD_REG", "register out of range")
+  }
+  if off < 0 || off % 8 != 0 || off > 32760 {
+    fail AsmError("A64_LDR64_OFF", "LDR64 offset #{off} must be 8-byte aligned in 0..=32760")
+  }
+  Int.bit_or(
+    u32(0xF940, 0x0000),
+    Int.bit_or(Int.shift_left(off / 8, 10), Int.bit_or(Int.shift_left(rn, 5), rt)),
+  )
+}
+
+pub fn a64_encode_str64(rt: Int, rn: Int, off: Int) -> Int fails AsmError {
+  if rt < 0 || rt > 31 || rn < 0 || rn > 31 {
+    fail AsmError("A64_BAD_REG", "register out of range")
+  }
+  if off < 0 || off % 8 != 0 || off > 32760 {
+    fail AsmError("A64_STR64_OFF", "STR64 offset #{off} must be 8-byte aligned in 0..=32760")
+  }
+  Int.bit_or(
+    u32(0xF900, 0x0000),
+    Int.bit_or(Int.shift_left(off / 8, 10), Int.bit_or(Int.shift_left(rn, 5), rt)),
+  )
+}
+
+pub fn a64_encode_sub_sp(bytes: Int) -> Int fails AsmError {
+  if bytes <= 0 || bytes % 16 != 0 || bytes > 4095 {
+    fail AsmError("A64_SP_ALIGN", "SUB SP imm #{bytes} must be positive 16-byte aligned <= 4095")
+  }
+  Int.bit_or(u32(0xD100, 0x03FF), Int.shift_left(bytes, 10))
+}
+
+pub fn a64_encode_add_sp(bytes: Int) -> Int fails AsmError {
+  if bytes <= 0 || bytes % 16 != 0 || bytes > 4095 {
+    fail AsmError("A64_SP_ALIGN", "ADD SP imm #{bytes} must be positive 16-byte aligned <= 4095")
+  }
+  Int.bit_or(u32(0x9100, 0x03FF), Int.shift_left(bytes, 10))
+}
+
+pub fn a64_encode_bl(from_off: Int, to_off: Int) -> Int fails AsmError {
+  diff = to_off - from_off
+  if diff % 4 != 0 { fail AsmError("A64_BL_ALIGN", "BL target not 4-byte aligned: #{diff}") }
+  words = diff / 4
+  if words < -33554432 || words >= 33554432 {
+    fail AsmError("A64_BL_RANGE", "BL displacement #{words} out of signed 26-bit range")
+  }
+  Int.bit_or(u32(0x9400, 0x0000), Int.bit_and(words, 0x03FFFFFF))
+}
+
+pub fn a64_encode_b(from_off: Int, to_off: Int) -> Int fails AsmError {
+  diff = to_off - from_off
+  if diff % 4 != 0 { fail AsmError("A64_B_ALIGN", "B target not 4-byte aligned: #{diff}") }
+  words = diff / 4
+  if words < -33554432 || words >= 33554432 {
+    fail AsmError("A64_B_RANGE", "B displacement #{words} out of signed 26-bit range")
+  }
+  Int.bit_or(u32(0x1400, 0x0000), Int.bit_and(words, 0x03FFFFFF))
+}
+
+fn a64_branch19(base: Int, from_off: Int, to_off: Int) -> Int fails AsmError {
+  diff = to_off - from_off
+  if diff % 4 != 0 { fail AsmError("A64_BR19_ALIGN", "branch target not 4-byte aligned") }
+  words = diff / 4
+  if words < -262144 || words >= 262144 {
+    fail AsmError("A64_BR19_RANGE", "branch displacement #{words} out of 19-bit range")
+  }
+  Int.bit_or(base, Int.shift_left(Int.bit_and(words, 0x7FFFF), 5))
+}
+
+pub fn a64_encode_movz(rd: Int, imm16: Int, hw: Int) -> Int fails AsmError {
+  if rd < 0 || rd > 30 { fail AsmError("A64_BAD_REG", "rd out of range") }
+  if hw < 0 || hw > 3 { fail AsmError("A64_BAD_HW", "hw out of range") }
+  Int.bit_or(
+    Int.bit_or(u32(0xD280, 0x0000), Int.shift_left(hw, 21)),
+    Int.bit_or(Int.shift_left(Int.bit_and(imm16, 0xFFFF), 5), rd),
+  )
+}
+
+pub fn a64_encode_movk(rd: Int, imm16: Int, hw: Int) -> Int fails AsmError {
+  if rd < 0 || rd > 30 { fail AsmError("A64_BAD_REG", "rd out of range") }
+  if hw < 0 || hw > 3 { fail AsmError("A64_BAD_HW", "hw out of range") }
+  Int.bit_or(
+    Int.bit_or(u32(0xF280, 0x0000), Int.shift_left(hw, 21)),
+    Int.bit_or(Int.shift_left(Int.bit_and(imm16, 0xFFFF), 5), rd),
+  )
+}
+
+pub fn a64_encode_mov_reg(rd: Int, rn: Int) -> Int fails AsmError {
+  if rd < 0 || rd > 30 || rn < 0 || rn > 30 { fail AsmError("A64_BAD_REG", "reg out of range") }
+  Int.bit_or(u32(0xAA00, 0x03E0), Int.bit_or(Int.shift_left(rn, 16), rd))
+}
+
+pub fn a64_encode_fmov_s_from_w(sd: Int, wn: Int) -> Int fails AsmError {
+  if sd < 0 || sd > 31 || wn < 0 || wn > 30 {
+    fail AsmError("A64_BAD_REG", "fmov reg out of range")
+  }
+  Int.bit_or(u32(0x1E27, 0x0000), Int.bit_or(Int.shift_left(wn, 5), sd))
+}
+
+pub enum A64Op {
+  Word(Int)
+  Lbl(Int)
+  AdrpAdd(Int, Int)
+  BlLbl(Int)
+  BlStub(Int)
+  BLbl(Int)
+  Cbz64Lbl(Int, Int)
+  Cbz32Lbl(Int, Int)
+  Cbnz64Lbl(Int, Int)
+  BEqLbl(Int)
+}
+
+pub type A64Asm(ops: List[A64Op], rodata: List[(Int, Bytes)], next_lbl: Int)
+
+pub fn a64_new() -> A64Asm {
+  A64Asm([], [], 1)
+}
+
+pub fn a64_label(b: A64Asm) -> (A64Asm, Int) {
+  (A64Asm(b.ops, b.rodata, b.next_lbl + 1), b.next_lbl)
+}
+
+pub fn a64_bind(b: A64Asm, lbl: Int) -> A64Asm {
+  A64Asm([Lbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_rodata(b: A64Asm, data: Bytes) -> (A64Asm, Int) {
+  lbl = b.next_lbl
+  (A64Asm(b.ops, [(lbl, align_bytes(data, 4)), ..b.rodata], lbl + 1), lbl)
+}
+
+pub fn a64_word(b: A64Asm, w: Int) -> A64Asm {
+  A64Asm([Word(w), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_imm32(b: A64Asm, rd: A64Reg, val: Int) -> A64Asm fails AsmError {
+  r = check_a64_gp(rd)
+  lo = Int.bit_and(val, 0xFFFF)
+  hi = Int.bit_and(Int.shift_right_unsigned(val, 16), 0xFFFF)
+  b1 = a64_word(b, a64_encode_movz(r, lo, 0))
+  if hi == 0 { b1 } else { a64_word(b1, a64_encode_movk(r, hi, 1)) }
+}
+
+pub fn a64_f32_imm(b: A64Asm, sd: Int, bits: Int) -> A64Asm fails AsmError {
+  b1 = a64_imm32(b, Gp(17), bits)
+  a64_word(b1, a64_encode_fmov_s_from_w(sd, 17))
+}
+
+pub fn a64_mov(b: A64Asm, rd: A64Reg, rn: A64Reg) -> A64Asm fails AsmError {
+  r = check_a64_gp(rd)
+  rn match {
+    Sp    -> a64_word(b, a64_code_sp_vs_xzr(True, r))
+    Xzr   -> a64_word(b, a64_code_sp_vs_xzr(False, r))
+    Gp(n) -> a64_word(b, a64_encode_mov_reg(r, n))
+  }
+}
+
+pub fn a64_stp_pre_sp(b: A64Asm, r1: Int, r2: Int, imm: Int) -> A64Asm fails AsmError {
+  if imm % 16 != 0 || imm < -512 || imm > 504 {
+    fail AsmError("A64_STP_ALIGN", "STP pre-index imm #{imm} must be 16-byte aligned in -512..=504")
+  }
+  imm7 = Int.bit_and(imm / 8, 0x7F)
+  w = Int.bit_or(
+    Int.bit_or(u32(0xA980, 0x03E0), Int.shift_left(imm7, 15)),
+    Int.bit_or(Int.shift_left(r2, 10), r1),
+  )
+  a64_word(b, w)
+}
+
+pub fn a64_ldp_post_sp(b: A64Asm, r1: Int, r2: Int, imm: Int) -> A64Asm fails AsmError {
+  if imm % 16 != 0 || imm < -512 || imm > 504 {
+    fail AsmError(
+      "A64_LDP_ALIGN",
+      "LDP post-index imm #{imm} must be 16-byte aligned in -512..=504",
+    )
+  }
+  imm7 = Int.bit_and(imm / 8, 0x7F)
+  w = Int.bit_or(
+    Int.bit_or(u32(0xA8C0, 0x03E0), Int.shift_left(imm7, 15)),
+    Int.bit_or(Int.shift_left(r2, 10), r1),
+  )
+  a64_word(b, w)
+}
+
+pub fn a64_sub_sp(b: A64Asm, bytes: Int) -> A64Asm fails AsmError {
+  a64_word(b, a64_encode_sub_sp(bytes))
+}
+
+pub fn a64_add_sp(b: A64Asm, bytes: Int) -> A64Asm fails AsmError {
+  a64_word(b, a64_encode_add_sp(bytes))
+}
+
+pub fn a64_add_sp_imm(b: A64Asm, rd: A64Reg, imm: Int) -> A64Asm fails AsmError {
+  r = check_a64_gp(rd)
+  if imm < 0 || imm > 4095 { fail AsmError("A64_ADD_IMM", "ADD imm out of range: #{imm}") }
+  a64_word(b, Int.bit_or(u32(0x9100, 0x03E0), Int.bit_or(Int.shift_left(imm, 10), r)))
+}
+
+pub fn a64_str64(b: A64Asm, rt: Int, base: A64Reg, off: Int) -> A64Asm fails AsmError {
+  rn = base match {
+    Sp    -> 31
+    Gp(n) -> n
+    Xzr   -> fail AsmError("A64_BAD_BASE", "cannot store to XZR base")
+  }
+  a64_word(b, a64_encode_str64(rt, rn, off))
+}
+
+pub fn a64_ldr64(b: A64Asm, rt: Int, base: A64Reg, off: Int) -> A64Asm fails AsmError {
+  rn = base match {
+    Sp    -> 31
+    Gp(n) -> n
+    Xzr   -> fail AsmError("A64_BAD_BASE", "cannot load from XZR base")
+  }
+  a64_word(b, a64_encode_ldr64(rt, rn, off))
+}
+
+pub fn a64_str32(b: A64Asm, rt: Int, base: A64Reg, off: Int) -> A64Asm fails AsmError {
+  rn = base match {
+    Sp    -> 31
+    Gp(n) -> n
+    Xzr   -> fail AsmError("A64_BAD_BASE", "cannot store to XZR base")
+  }
+  if off < 0 || off % 4 != 0 || off > 16380 {
+    fail AsmError("A64_STR32_OFF", "STR32 offset #{off} invalid")
+  }
+  w = Int.bit_or(
+    u32(0xB900, 0x0000),
+    Int.bit_or(Int.shift_left(off / 4, 10), Int.bit_or(Int.shift_left(rn, 5), rt)),
+  )
+  a64_word(b, w)
+}
+
+pub fn a64_ldr32(b: A64Asm, rt: Int, base: A64Reg, off: Int) -> A64Asm fails AsmError {
+  rn = base match {
+    Sp    -> 31
+    Gp(n) -> n
+    Xzr   -> fail AsmError("A64_BAD_BASE", "cannot load from XZR base")
+  }
+  if off < 0 || off % 4 != 0 || off > 16380 {
+    fail AsmError("A64_LDR32_OFF", "LDR32 offset #{off} invalid")
+  }
+  w = Int.bit_or(
+    u32(0xB940, 0x0000),
+    Int.bit_or(Int.shift_left(off / 4, 10), Int.bit_or(Int.shift_left(rn, 5), rt)),
+  )
+  a64_word(b, w)
+}
+
+pub fn a64_cmp32_imm(b: A64Asm, rn: Int, imm: Int) -> A64Asm fails AsmError {
+  if rn < 0 || rn > 30 || imm < 0 || imm > 4095 {
+    fail AsmError("A64_CMP_IMM", "cmp imm out of range")
+  }
+  a64_word(
+    b,
+    Int.bit_or(u32(0x7100, 0x001F), Int.bit_or(Int.shift_left(imm, 10), Int.shift_left(rn, 5))),
+  )
+}
+
+pub fn a64_cmp32_reg(b: A64Asm, rn: Int, rm: Int) -> A64Asm fails AsmError {
+  if rn < 0 || rn > 30 || rm < 0 || rm > 30 { fail AsmError("A64_BAD_REG", "cmp reg out of range") }
+  a64_word(
+    b,
+    Int.bit_or(u32(0x6B00, 0x001F), Int.bit_or(Int.shift_left(rm, 16), Int.shift_left(rn, 5))),
+  )
+}
+
+pub fn a64_adrp_add(b: A64Asm, rd: A64Reg, lbl: Int) -> A64Asm fails AsmError {
+  r = check_a64_gp(rd)
+  A64Asm([AdrpAdd(r, lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_bl_stub(b: A64Asm, stub_idx: Int) -> A64Asm {
+  A64Asm([BlStub(stub_idx), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_bl(b: A64Asm, lbl: Int) -> A64Asm {
+  A64Asm([BlLbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_b(b: A64Asm, lbl: Int) -> A64Asm {
+  A64Asm([BLbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_cbz64(b: A64Asm, rt: Int, lbl: Int) -> A64Asm {
+  A64Asm([Cbz64Lbl(rt, lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_cbz32(b: A64Asm, rt: Int, lbl: Int) -> A64Asm {
+  A64Asm([Cbz32Lbl(rt, lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_cbnz64(b: A64Asm, rt: Int, lbl: Int) -> A64Asm {
+  A64Asm([Cbnz64Lbl(rt, lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_b_eq(b: A64Asm, lbl: Int) -> A64Asm {
+  A64Asm([BEqLbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn a64_ret(b: A64Asm) -> A64Asm {
+  a64_word(b, u32(0xD65F, 0x03C0))
+}
+
+fn a64_op_size(op: A64Op) -> Int {
+  op match {
+    Lbl(_)        -> 0
+    AdrpAdd(_, _) -> 8
+    _             -> 4
+  }
+}
+
+## Finishes AArch64 assembly into `(text, rodata)` placing `stub_count * 12` bytes between them.
+pub fn a64_finish(b: A64Asm, stub_count: Int) -> (Bytes, Bytes) fails AsmError {
+  ops = List.reverse(b.ops)
+  (labels, text_len) = List.fold(ops, (Map.empty(), 0), |(m, off), op| {
+    op match {
+      Lbl(id) -> (Map.insert(m, id, off), off)
+      _       -> (m, off + a64_op_size(op))
+    }
+  })
+  stubs_len = stub_count * 12
+  ro_start = text_len + stubs_len
+  ro_list = List.reverse(b.rodata)
+  (all_labels, ro_parts_rev, _) = List.fold(
+    ro_list,
+    (labels, [], ro_start),
+    |(m, ps, off), (id, data)| {
+      (Map.insert(m, id, off), [data, ..ps], off + Bytes.size(data))
+    },
+  )
+  find = |id| Map.get(all_labels, id) match {
+    Some(o) -> o
+    None    -> fail AsmError("A64_UNDEF_LABEL", "undefined label #{id}")
+  }
+  (_, words_rev) = a64_emit_go(ops, 0, text_len, all_labels, [])
+  _ = find
+  (u32s_le(List.reverse(words_rev)), Bytes.concat(List.reverse(ro_parts_rev)))
+}
+
+fn a64_emit_go(
+  ops: List[A64Op],
+  at: Int,
+  text_len: Int,
+  labels: Map[Int, Int],
+  acc: List[Int],
+) -> (Int, List[Int]) fails AsmError {
+  ops match {
+    [] -> (at, acc)
+    [op, ..rest] -> {
+      need = |id| Map.get(labels, id) match {
+        Some(o) -> o
+        None    -> fail AsmError("A64_UNDEF_LABEL", "undefined label #{id}")
+      }
+      next_acc = op match {
+        Lbl(_)           -> acc
+        Word(w)          -> [w, ..acc]
+        AdrpAdd(rd, id) -> {
+          target = need(id)
+          delta = a64_check_adrp_delta(at, target)
+          adrp = a64_encode_adrp(rd, delta)
+          add = Int.bit_or(
+            u32(0x9100, 0x0000),
+            Int.bit_or(Int.shift_left(target % 4096, 10), Int.bit_or(Int.shift_left(rd, 5), rd)),
+          )
+          [add, adrp, ..acc]
+        }
+        BlStub(i)        -> [a64_encode_bl(at, text_len + i * 12), ..acc]
+        BlLbl(id)        -> [a64_encode_bl(at, need(id)), ..acc]
+        BLbl(id)         -> [a64_encode_b(at, need(id)), ..acc]
+        Cbz64Lbl(rt, id) -> [a64_branch19(Int.bit_or(u32(0xB400, 0x0000), rt), at, need(id)), ..acc]
+        Cbz32Lbl(rt, id) -> [a64_branch19(Int.bit_or(u32(0x3400, 0x0000), rt), at, need(id)), ..acc]
+        Cbnz64Lbl(rt, id) -> [
+          a64_branch19(Int.bit_or(u32(0xB500, 0x0000), rt), at, need(id)),
+          ..acc,
+        ]
+        BEqLbl(id)       -> [a64_branch19(u32(0x5400, 0x0000), at, need(id)), ..acc]
+      }
+      a64_emit_go(rest, at + a64_op_size(op), text_len, labels, next_acc)
+    }
+  }
+}
+
+# ---- Checked x86_64 assembler (SysV AMD64 + Win64 PE32+) ----
+
+pub enum X64Reg {
+  Rax
+  Rcx
+  Rdx
+  Rbx
+  Rsp
+  Rbp
+  Rsi
+  Rdi
+  Reg8
+  Reg9
+  Reg10
+  Reg11
+  Reg12
+  Reg13
+  Reg14
+  Reg15
+} derive Eq, Show
+
+fn xreg(r: X64Reg) -> Int {
+  r match {
+    Rax   -> 0
+    Rcx   -> 1
+    Rdx   -> 2
+    Rbx   -> 3
+    Rsp   -> 4
+    Rbp   -> 5
+    Rsi   -> 6
+    Rdi   -> 7
+    Reg8  -> 8
+    Reg9  -> 9
+    Reg10 -> 10
+    Reg11 -> 11
+    Reg12 -> 12
+    Reg13 -> 13
+    Reg14 -> 14
+    Reg15 -> 15
+  }
+}
+
+fn rex(w: Int, r: Int, x: Int, b: Int) -> Int {
+  Int.bit_or(
+    0x40,
+    Int.bit_or(
+      Int.shift_left(w, 3),
+      Int.bit_or(
+        Int.shift_left(Int.shift_right_unsigned(r, 3), 2),
+        Int.bit_or(
+          Int.shift_left(Int.shift_right_unsigned(x, 3), 1),
+          Int.shift_right_unsigned(b, 3),
+        ),
+      ),
+    ),
+  )
+}
+
+fn rex_opt(r: Int, x: Int, b: Int) -> List[Int] {
+  v = rex(0, r, x, b)
+  if v == 0x40 { [] } else { [v] }
+}
+
+fn modrm_disp32(reg_field: Int, base: Int, disp: Int) -> List[Int] {
+  modrm = Int.bit_or(
+    0x80,
+    Int.bit_or(Int.shift_left(Int.bit_and(reg_field, 7), 3), Int.bit_and(base, 7)),
+  )
+  if Int.bit_and(base, 7) == 4 {
+    [modrm, 0x24, ..little32(disp)]
+  } else {
+    [modrm, ..little32(disp)]
+  }
+}
+
+pub fn x64_check_frame_align(pushed_qwords: Int, frame_bytes: Int) -> () fails AsmError {
+  if frame_bytes < 0 { fail AsmError("X64_NEG_FRAME", "frame bytes cannot be negative") }
+  # On entry after `call`, RSP % 16 == 8.
+  total = 8 + pushed_qwords * 8 + frame_bytes
+  if total % 16 != 0 {
+    fail AsmError(
+      "X64_RSP_ALIGN",
+      "frame violates 16-byte RSP alignment before call (mod 16 = #{total % 16})",
+    )
+  }
+}
+
+pub fn x64_check_disp32(from_next_ip: Int, to_off: Int) -> Int fails AsmError {
+  # Within 32-bit Emela Int range, verify difference cannot silently wrap.
+  if to_off >= 0 && from_next_ip >= 0 {
+    to_off - from_next_ip
+  } else if to_off < from_next_ip {
+    fail AsmError("X64_DISP32_RANGE", "signed disp32 out of safe range")
+  } else {
+    to_off - from_next_ip
+  }
+}
+
+pub enum X64Op {
+  Raw(Bytes)
+  XLbl(Int)
+  LeaRip(Int, Int)
+  CallStub(Int)
+  CallLbl(Int)
+  CallIat(Int, Int)
+  JmpLbl(Int)
+  JeLbl(Int)
+  JneLbl(Int)
+  JlLbl(Int)
+}
+
+pub type X64Asm(ops: List[X64Op], rodata: List[(Int, Bytes)], next_lbl: Int)
+
+pub fn x64_new() -> X64Asm {
+  X64Asm([], [], 1)
+}
+
+pub fn x64_label(b: X64Asm) -> (X64Asm, Int) {
+  (X64Asm(b.ops, b.rodata, b.next_lbl + 1), b.next_lbl)
+}
+
+pub fn x64_bind(b: X64Asm, lbl: Int) -> X64Asm {
+  X64Asm([XLbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_rodata(b: X64Asm, data: Bytes) -> (X64Asm, Int) {
+  lbl = b.next_lbl
+  (X64Asm(b.ops, [(lbl, align_bytes(data, 4)), ..b.rodata], lbl + 1), lbl)
+}
+
+pub fn x64_raw(b: X64Asm, bs: Bytes) -> X64Asm {
+  X64Asm([Raw(bs), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_push(b: X64Asm, r: X64Reg) -> X64Asm {
+  id = xreg(r)
+  bs = if id >= 8 { [0x41, 0x50 + Int.bit_and(id, 7)] } else { [0x50 + id] }
+  x64_raw(b, bytes_of(bs))
+}
+
+pub fn x64_pop(b: X64Asm, r: X64Reg) -> X64Asm {
+  id = xreg(r)
+  bs = if id >= 8 { [0x41, 0x58 + Int.bit_and(id, 7)] } else { [0x58 + id] }
+  x64_raw(b, bytes_of(bs))
+}
+
+pub fn x64_sub_rsp(b: X64Asm, imm: Int) -> X64Asm {
+  if imm <= 0 { b } else { x64_raw(b, bytes_of([0x48, 0x81, 0xEC, ..little32(imm)])) }
+}
+
+pub fn x64_add_rsp(b: X64Asm, imm: Int) -> X64Asm {
+  if imm <= 0 { b } else { x64_raw(b, bytes_of([0x48, 0x81, 0xC4, ..little32(imm)])) }
+}
+
+pub fn x64_mov_rr(b: X64Asm, dst: X64Reg, src: X64Reg) -> X64Asm {
+  d = xreg(dst)
+  s = xreg(src)
+  x64_raw(
+    b,
+    bytes_of(
+      [
+        rex(1, s, 0, d),
+        0x89,
+        Int.bit_or(0xC0, Int.bit_or(Int.shift_left(Int.bit_and(s, 7), 3), Int.bit_and(d, 7))),
+      ],
+    ),
+  )
+}
+
+pub fn x64_mov_rr32(b: X64Asm, dst: X64Reg, src: X64Reg) -> X64Asm {
+  d = xreg(dst)
+  s = xreg(src)
+  tail = [
+    0x89,
+    Int.bit_or(0xC0, Int.bit_or(Int.shift_left(Int.bit_and(s, 7), 3), Int.bit_and(d, 7))),
+  ]
+  x64_raw(b, bytes_of(List.append(rex_opt(s, 0, d), tail)))
+}
+
+pub fn x64_xor_rr32(b: X64Asm, dst: X64Reg, src: X64Reg) -> X64Asm {
+  d = xreg(dst)
+  s = xreg(src)
+  tail = [
+    0x31,
+    Int.bit_or(0xC0, Int.bit_or(Int.shift_left(Int.bit_and(s, 7), 3), Int.bit_and(d, 7))),
+  ]
+  x64_raw(b, bytes_of(List.append(rex_opt(s, 0, d), tail)))
+}
+
+pub fn x64_mov_imm32(b: X64Asm, dst: X64Reg, val: Int) -> X64Asm {
+  d = xreg(dst)
+  head = if d >= 8 { [0x41, 0xB8 + Int.bit_and(d, 7)] } else { [0xB8 + d] }
+  x64_raw(b, bytes_of(List.append(head, little32(val))))
+}
+
+pub fn x64_mov_imm64(b: X64Asm, dst: X64Reg, lo: Int, hi: Int) -> X64Asm {
+  d = xreg(dst)
+  head = [rex(1, 0, 0, d), 0xB8 + Int.bit_and(d, 7)]
+  x64_raw(b, bytes_of(List.append(head, List.append(little32(lo), little32(hi)))))
+}
+
+pub fn x64_mov_al_imm8(b: X64Asm, count: Int) -> X64Asm fails AsmError {
+  if count < 0 || count > 8 {
+    fail AsmError("X64_BAD_AL", "SysV vararg al must be 0..=8, got #{count}")
+  }
+  x64_raw(b, bytes_of([0xB0, count]))
+}
+
+pub fn x64_movd_xmm_r32(b: X64Asm, xmm: Int, src: X64Reg) -> X64Asm fails AsmError {
+  if xmm < 0 || xmm > 15 { fail AsmError("X64_BAD_XMM", "xmm out of range") }
+  s = xreg(src)
+  rpref = rex_opt(xmm, 0, s)
+  tail = [
+    0x0F,
+    0x6E,
+    Int.bit_or(0xC0, Int.bit_or(Int.shift_left(Int.bit_and(xmm, 7), 3), Int.bit_and(s, 7))),
+  ]
+  x64_raw(b, bytes_of([0x66, ..List.append(rpref, tail)]))
+}
+
+pub fn x64_movq_xmm_r64(b: X64Asm, xmm: Int, src: X64Reg) -> X64Asm fails AsmError {
+  if xmm < 0 || xmm > 15 { fail AsmError("X64_BAD_XMM", "xmm out of range") }
+  s = xreg(src)
+  tail = [
+    0x66,
+    rex(1, xmm, 0, s),
+    0x0F,
+    0x6E,
+    Int.bit_or(0xC0, Int.bit_or(Int.shift_left(Int.bit_and(xmm, 7), 3), Int.bit_and(s, 7))),
+  ]
+  x64_raw(b, bytes_of(tail))
+}
+
+pub fn x64_mov_rm64(b: X64Asm, dst: X64Reg, base: X64Reg, disp: Int) -> X64Asm {
+  d = xreg(dst)
+  bs = xreg(base)
+  x64_raw(b, bytes_of([rex(1, d, 0, bs), 0x8B, ..modrm_disp32(d, bs, disp)]))
+}
+
+pub fn x64_mov_rm32(b: X64Asm, dst: X64Reg, base: X64Reg, disp: Int) -> X64Asm {
+  d = xreg(dst)
+  bs = xreg(base)
+  tail = [0x8B, ..modrm_disp32(d, bs, disp)]
+  x64_raw(b, bytes_of(List.append(rex_opt(d, 0, bs), tail)))
+}
+
+pub fn x64_mov_mr64(b: X64Asm, base: X64Reg, disp: Int, src: X64Reg) -> X64Asm {
+  bs = xreg(base)
+  s = xreg(src)
+  x64_raw(b, bytes_of([rex(1, s, 0, bs), 0x89, ..modrm_disp32(s, bs, disp)]))
+}
+
+pub fn x64_mov_mr32(b: X64Asm, base: X64Reg, disp: Int, src: X64Reg) -> X64Asm {
+  bs = xreg(base)
+  s = xreg(src)
+  tail = [0x89, ..modrm_disp32(s, bs, disp)]
+  x64_raw(b, bytes_of(List.append(rex_opt(s, 0, bs), tail)))
+}
+
+pub fn x64_lea_disp(b: X64Asm, dst: X64Reg, base: X64Reg, disp: Int) -> X64Asm {
+  d = xreg(dst)
+  bs = xreg(base)
+  x64_raw(b, bytes_of([rex(1, d, 0, bs), 0x8D, ..modrm_disp32(d, bs, disp)]))
+}
+
+pub fn x64_lea_rip(b: X64Asm, dst: X64Reg, lbl: Int) -> X64Asm {
+  X64Asm([LeaRip(xreg(dst), lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_test_rr64(b: X64Asm, a: X64Reg, c: X64Reg) -> X64Asm {
+  ia = xreg(a)
+  ic = xreg(c)
+  x64_raw(
+    b,
+    bytes_of(
+      [
+        rex(1, ic, 0, ia),
+        0x85,
+        Int.bit_or(0xC0, Int.bit_or(Int.shift_left(Int.bit_and(ic, 7), 3), Int.bit_and(ia, 7))),
+      ],
+    ),
+  )
+}
+
+pub fn x64_test_rr32(b: X64Asm, a: X64Reg, c: X64Reg) -> X64Asm {
+  ia = xreg(a)
+  ic = xreg(c)
+  tail = [
+    0x85,
+    Int.bit_or(0xC0, Int.bit_or(Int.shift_left(Int.bit_and(ic, 7), 3), Int.bit_and(ia, 7))),
+  ]
+  x64_raw(b, bytes_of(List.append(rex_opt(ic, 0, ia), tail)))
+}
+
+pub fn x64_cmp_r32_imm(b: X64Asm, r: X64Reg, imm: Int) -> X64Asm {
+  ir = xreg(r)
+  tail = [0x81, Int.bit_or(0xF8, Int.bit_and(ir, 7)), ..little32(imm)]
+  x64_raw(b, bytes_of(List.append(rex_opt(0, 0, ir), tail)))
+}
+
+pub fn x64_add_r32_imm8(b: X64Asm, r: X64Reg, imm: Int) -> X64Asm {
+  ir = xreg(r)
+  tail = [0x83, Int.bit_or(0xC0, Int.bit_and(ir, 7)), Int.bit_and(imm, 255)]
+  x64_raw(b, bytes_of(List.append(rex_opt(0, 0, ir), tail)))
+}
+
+pub fn x64_shl_r64_imm8(b: X64Asm, r: X64Reg, imm: Int) -> X64Asm {
+  ir = xreg(r)
+  x64_raw(
+    b,
+    bytes_of([rex(1, 0, 0, ir), 0xC1, Int.bit_or(0xE0, Int.bit_and(ir, 7)), Int.bit_and(imm, 255)]),
+  )
+}
+
+pub fn x64_shr_r32_imm8(b: X64Asm, r: X64Reg, imm: Int) -> X64Asm {
+  ir = xreg(r)
+  tail = [0xC1, Int.bit_or(0xE8, Int.bit_and(ir, 7)), Int.bit_and(imm, 255)]
+  x64_raw(b, bytes_of(List.append(rex_opt(0, 0, ir), tail)))
+}
+
+pub fn x64_and_r32_imm8(b: X64Asm, r: X64Reg, imm: Int) -> X64Asm {
+  ir = xreg(r)
+  tail = [0x83, Int.bit_or(0xE0, Int.bit_and(ir, 7)), Int.bit_and(imm, 255)]
+  x64_raw(b, bytes_of(List.append(rex_opt(0, 0, ir), tail)))
+}
+
+pub fn x64_add_rr64(b: X64Asm, dst: X64Reg, src: X64Reg) -> X64Asm {
+  d = xreg(dst)
+  s = xreg(src)
+  x64_raw(
+    b,
+    bytes_of(
+      [
+        rex(1, s, 0, d),
+        0x01,
+        Int.bit_or(0xC0, Int.bit_or(Int.shift_left(Int.bit_and(s, 7), 3), Int.bit_and(d, 7))),
+      ],
+    ),
+  )
+}
+
+pub fn x64_movzx_r64_m8_idx(b: X64Asm, dst: X64Reg, base: X64Reg, idx: X64Reg) -> X64Asm
+  fails AsmError {
+  d = xreg(dst)
+  bs = xreg(base)
+  ix = xreg(idx)
+  if ix == 4 || Int.bit_and(bs, 7) == 5 {
+    fail AsmError("X64_SIB_BASE", "unsupported SIB base/index combination")
+  }
+  sib = Int.bit_or(Int.shift_left(Int.bit_and(ix, 7), 3), Int.bit_and(bs, 7))
+  x64_raw(
+    b,
+    bytes_of(
+      [rex(1, d, ix, bs), 0x0F, 0xB6, Int.bit_or(0x04, Int.shift_left(Int.bit_and(d, 7), 3)), sib],
+    ),
+  )
+}
+
+pub fn x64_mov_m8_idx_r(b: X64Asm, base: X64Reg, idx: X64Reg, src: X64Reg) -> X64Asm
+  fails AsmError {
+  bs = xreg(base)
+  ix = xreg(idx)
+  s = xreg(src)
+  if ix == 4 || Int.bit_and(bs, 7) == 5 {
+    fail AsmError("X64_SIB_BASE", "unsupported SIB base/index combination")
+  }
+  sib = Int.bit_or(Int.shift_left(Int.bit_and(ix, 7), 3), Int.bit_and(bs, 7))
+  x64_raw(
+    b,
+    bytes_of(
+      [rex(0, s, ix, bs), 0x88, Int.bit_or(0x04, Int.shift_left(Int.bit_and(s, 7), 3)), sib],
+    ),
+  )
+}
+
+pub fn x64_call_stub(b: X64Asm, stub_idx: Int) -> X64Asm {
+  X64Asm([CallStub(stub_idx), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_call_lbl(b: X64Asm, lbl: Int) -> X64Asm {
+  X64Asm([CallLbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_call_reg(b: X64Asm, r: X64Reg) -> X64Asm {
+  ir = xreg(r)
+  bs = if ir >= 8 {
+    [0x41, 0xFF, Int.bit_or(0xD0, Int.bit_and(ir, 7))]
+  } else {
+    [0xFF, Int.bit_or(0xD0, ir)]
+  }
+  x64_raw(b, bytes_of(bs))
+}
+
+pub fn x64_call_iat(b: X64Asm, text_rva: Int, slot_rva: Int) -> X64Asm {
+  X64Asm([CallIat(text_rva, slot_rva), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_jmp(b: X64Asm, lbl: Int) -> X64Asm {
+  X64Asm([JmpLbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_je(b: X64Asm, lbl: Int) -> X64Asm {
+  X64Asm([JeLbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_jne(b: X64Asm, lbl: Int) -> X64Asm {
+  X64Asm([JneLbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_jl(b: X64Asm, lbl: Int) -> X64Asm {
+  X64Asm([JlLbl(lbl), ..b.ops], b.rodata, b.next_lbl)
+}
+
+pub fn x64_ret(b: X64Asm) -> X64Asm {
+  x64_raw(b, bytes_of([0xC3]))
+}
+
+fn x64_op_size(op: X64Op) -> Int {
+  op match {
+    Raw(bs)       -> Bytes.size(bs)
+    XLbl(_)       -> 0
+    LeaRip(_, _)  -> 7
+    CallStub(_)   -> 5
+    CallLbl(_)    -> 5
+    CallIat(_, _) -> 6
+    JmpLbl(_)     -> 5
+    JeLbl(_)      -> 6
+    JneLbl(_)     -> 6
+    JlLbl(_)      -> 6
+  }
+}
+
+## Finishes x86_64 assembly. For PE32+, pass `stub_count = 0` so rodata sits immediately after text.
+pub fn x64_finish(b: X64Asm, stub_count: Int) -> (Bytes, Bytes) fails AsmError {
+  ops = List.reverse(b.ops)
+  (labels, text_len) = List.fold(ops, (Map.empty(), 0), |(m, off), op| {
+    op match {
+      XLbl(id) -> (Map.insert(m, id, off), off)
+      _        -> (m, off + x64_op_size(op))
+    }
+  })
+  ro_start = text_len + stub_count * 6
+  ro_list = List.reverse(b.rodata)
+  (all_labels, ro_parts_rev, _) = List.fold(
+    ro_list,
+    (labels, [], ro_start),
+    |(m, ps, off), (id, data)| {
+      (Map.insert(m, id, off), [data, ..ps], off + Bytes.size(data))
+    },
+  )
+  (_, parts_rev) = x64_emit_go(ops, 0, text_len, all_labels, [])
+  (Bytes.concat(List.reverse(parts_rev)), Bytes.concat(List.reverse(ro_parts_rev)))
+}
+
+fn x64_emit_go(
+  ops: List[X64Op],
+  at: Int,
+  text_len: Int,
+  labels: Map[Int, Int],
+  acc: List[Bytes],
+) -> (Int, List[Bytes]) fails AsmError {
+  ops match {
+    [] -> (at, acc)
+    [op, ..rest] -> {
+      need = |id| Map.get(labels, id) match {
+        Some(o) -> o
+        None    -> fail AsmError("X64_UNDEF_LABEL", "undefined label #{id}")
+      }
+      sz = x64_op_size(op)
+      next_ip = at + sz
+      chunk = op match {
+        Raw(bs)     -> bs
+        XLbl(_)     -> Bytes.empty()
+        LeaRip(d, id) -> {
+          disp = need(id) - next_ip
+          bytes_of(
+            [
+              rex(1, d, 0, 0),
+              0x8D,
+              Int.bit_or(0x05, Int.shift_left(Int.bit_and(d, 7), 3)),
+              ..little32(disp),
+            ],
+          )
+        }
+        CallStub(i) -> bytes_of([0xE8, ..little32(text_len + i * 6 - next_ip)])
+        CallLbl(id) -> bytes_of([0xE8, ..little32(need(id) - next_ip)])
+        CallIat(text_rva, slot_rva) -> {
+          bytes_of([0xFF, 0x15, ..little32(slot_rva - (text_rva + next_ip))])
+        }
+        JmpLbl(id)  -> bytes_of([0xE9, ..little32(need(id) - next_ip)])
+        JeLbl(id)   -> bytes_of([0x0F, 0x84, ..little32(need(id) - next_ip)])
+        JneLbl(id)  -> bytes_of([0x0F, 0x85, ..little32(need(id) - next_ip)])
+        JlLbl(id)   -> bytes_of([0x0F, 0x8C, ..little32(need(id) - next_ip)])
+      }
+      x64_emit_go(rest, next_ip, text_len, labels, [chunk, ..acc])
+    }
+  }
+}

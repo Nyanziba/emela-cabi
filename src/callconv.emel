@@ -1,0 +1,672 @@
+# Complete C ABI calling-convention planner and 35+ failure-mode safety guards.
+
+import Layout.{
+  CArray,
+  CBool,
+  CLong,
+  CStruct,
+  CType,
+  CULong,
+  CUnion,
+  Cf32,
+  Cf64,
+  Ci16,
+  Ci32,
+  Ci64,
+  Ci8,
+  Cu16,
+  Cu32,
+  Cu64,
+  Cu8,
+  DuplicateField,
+  EbInt,
+  EbMemory,
+  EbSse,
+  EightbyteClass,
+  EmptyAggregate,
+  HfaF32,
+  HfaF64,
+  HfaKind,
+  InvalidAlign,
+  NegativeOffset,
+  NotHfa,
+  Ptr,
+  SizeOverflow,
+  ZeroArrayLen,
+  align_up,
+  checked_add_nn,
+  classify_aapcs64_hfa,
+  classify_sysv_x64,
+  type_size_align,
+  win64_passes_by_value,
+}
+import Target.{AbiSpec, LinuxAarch64, LinuxX64, MacOsArm64, MacOsX64, Target, WindowsX64, abi_of}
+import Std.Bytes.{Bytes}
+
+pub error AbiViolation(code: String, detail: String) derive Eq, Show
+
+pub enum ArgLoc {
+  Gpr(Int)
+  Fpr(Int)
+  GprPair(Int, Int)
+  FprSeq(Int, Int)
+  Win64Dual(Int, Int)
+  Stack(Int)
+  Indirect(Int)
+  IndirectStack(Int)
+} derive Eq, Show
+
+pub enum RetLoc {
+  RetVoid
+  RetGpr(Int)
+  RetFpr(Int)
+  RetGprPair
+  RetFprSeq(Int)
+  RetIndirect(String)
+} derive Eq, Show
+
+pub type CallPlan(
+  target: Target,
+  has_sret: Bool,
+  sret_reg: String,
+  arg_locs: List[ArgLoc],
+  ret_loc: RetLoc,
+  al_xmm_count: Int,
+  shadow_space: Int,
+  outgoing_stack_bytes: Int,
+) derive Eq, Show
+
+fn is_float_ty(ty: CType) -> Bool {
+  ty match {
+    Cf32 -> True
+    Cf64 -> True
+    _    -> False
+  }
+}
+
+fn is_aggregate_ty(ty: CType) -> Bool {
+  ty match {
+    CStruct(_)   -> True
+    CUnion(_)    -> True
+    CArray(_, _) -> True
+    _            -> False
+  }
+}
+
+fn plan_ret(target: Target, ret: Option[CType]) -> (RetLoc, Bool, String)
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  ret match {
+    None -> (RetVoid, False, "")
+    Some(ty) -> {
+      spec = abi_of(target)
+      ty match {
+        Cf32   -> (RetFpr(0), False, "")
+        Cf64   -> (RetFpr(0), False, "")
+        Ci8    -> (RetGpr(0), False, "")
+        Cu8    -> (RetGpr(0), False, "")
+        Ci16   -> (RetGpr(0), False, "")
+        Cu16   -> (RetGpr(0), False, "")
+        Ci32   -> (RetGpr(0), False, "")
+        Cu32   -> (RetGpr(0), False, "")
+        Ci64   -> (RetGpr(0), False, "")
+        Cu64   -> (RetGpr(0), False, "")
+        CLong  -> (RetGpr(0), False, "")
+        CULong -> (RetGpr(0), False, "")
+        CBool  -> (RetGpr(0), False, "")
+        Ptr    -> (RetGpr(0), False, "")
+        _ -> {
+          (size, _) = type_size_align(target, ty)
+          if spec.is_arm64 {
+            classify_aapcs64_hfa(target, ty) match {
+              HfaF32(k) -> (RetFprSeq(k), False, "")
+              HfaF64(k) -> (RetFprSeq(k), False, "")
+              NotHfa -> {
+                if size <= 8 {
+                  (RetGpr(0), False, "")
+                } else if size <= 16 {
+                  (RetGprPair, False, "")
+                } else {
+                  (RetIndirect("x8"), True, "x8")
+                }
+              }
+            }
+          } else if spec.is_windows {
+            if win64_passes_by_value(size) {
+              (RetGpr(0), False, "")
+            } else {
+              (RetIndirect("rcx"), True, "rcx")
+            }
+          } else {
+            classes = classify_sysv_x64(target, ty)
+            classes match {
+              [EbMemory]     -> (RetIndirect("rdi"), True, "rdi")
+              [EbSse]        -> (RetFpr(0), False, "")
+              [EbSse, EbSse] -> (RetFprSeq(2), False, "")
+              [EbInt]        -> (RetGpr(0), False, "")
+              [EbInt, EbInt] -> (RetGprPair, False, "")
+              _              -> (RetGprPair, False, "")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+type PlanState(gpr: Int, fpr: Int, stack_off: Int, locs: List[ArgLoc])
+
+fn place_arm64(spec: AbiSpec, ty: CType, is_vararg: Bool, st: PlanState) -> PlanState
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  (size, align) = type_size_align(spec.target, ty)
+  # Darwin AArch64 spills ALL variadic arguments onto 8-byte aligned stack slots.
+  if spec.is_darwin && is_vararg {
+    off = align_up(st.stack_off, 8)
+    slot_sz = Int.max(size, 8)
+    next_off = align_up(checked_add_nn(off, slot_sz), 8)
+    PlanState(st.gpr, st.fpr, next_off, [Stack(off), ..st.locs])
+  } else if is_float_ty(ty) {
+    if st.fpr < spec.fpr_arg_count {
+      PlanState(st.gpr, st.fpr + 1, st.stack_off, [Fpr(st.fpr), ..st.locs])
+    } else if spec.darwin_subword_stack_pack && size < 8 {
+      off = align_up(st.stack_off, align)
+      PlanState(st.gpr, st.fpr, checked_add_nn(off, size), [Stack(off), ..st.locs])
+    } else {
+      off = align_up(st.stack_off, 8)
+      PlanState(st.gpr, st.fpr, checked_add_nn(off, 8), [Stack(off), ..st.locs])
+    }
+  } else if is_aggregate_ty(ty) {
+    classify_aapcs64_hfa(spec.target, ty) match {
+      HfaF32(k) -> {
+        if st.fpr + k <= spec.fpr_arg_count {
+          PlanState(st.gpr, st.fpr + k, st.stack_off, [FprSeq(st.fpr, k), ..st.locs])
+        } else {
+          off = align_up(st.stack_off, Int.max(align, 8))
+          PlanState(
+            st.gpr,
+            spec.fpr_arg_count,
+            checked_add_nn(off, align_up(size, 8)),
+            [Stack(off), ..st.locs],
+          )
+        }
+      }
+      HfaF64(k) -> {
+        if st.fpr + k <= spec.fpr_arg_count {
+          PlanState(st.gpr, st.fpr + k, st.stack_off, [FprSeq(st.fpr, k), ..st.locs])
+        } else {
+          off = align_up(st.stack_off, 8)
+          PlanState(
+            st.gpr,
+            spec.fpr_arg_count,
+            checked_add_nn(off, align_up(size, 8)),
+            [Stack(off), ..st.locs],
+          )
+        }
+      }
+      NotHfa -> {
+        if size > 16 {
+          if st.gpr < spec.gpr_arg_count {
+            PlanState(st.gpr + 1, st.fpr, st.stack_off, [Indirect(st.gpr), ..st.locs])
+          } else {
+            off = align_up(st.stack_off, 8)
+            PlanState(st.gpr, st.fpr, checked_add_nn(off, 8), [IndirectStack(off), ..st.locs])
+          }
+        } else if size > 8 {
+          if st.gpr + 2 <= spec.gpr_arg_count {
+            PlanState(st.gpr + 2, st.fpr, st.stack_off, [GprPair(st.gpr, st.gpr + 1), ..st.locs])
+          } else {
+            off = align_up(st.stack_off, 8)
+            PlanState(spec.gpr_arg_count, st.fpr, checked_add_nn(off, 16), [Stack(off), ..st.locs])
+          }
+        } else if st.gpr < spec.gpr_arg_count {
+          PlanState(st.gpr + 1, st.fpr, st.stack_off, [Gpr(st.gpr), ..st.locs])
+        } else {
+          off = align_up(st.stack_off, 8)
+          PlanState(st.gpr, st.fpr, checked_add_nn(off, 8), [Stack(off), ..st.locs])
+        }
+      }
+    }
+  } else if st.gpr < spec.gpr_arg_count {
+    PlanState(st.gpr + 1, st.fpr, st.stack_off, [Gpr(st.gpr), ..st.locs])
+  } else if spec.darwin_subword_stack_pack && size < 8 {
+    off = align_up(st.stack_off, align)
+    PlanState(st.gpr, st.fpr, checked_add_nn(off, size), [Stack(off), ..st.locs])
+  } else {
+    off = align_up(st.stack_off, 8)
+    PlanState(st.gpr, st.fpr, checked_add_nn(off, 8), [Stack(off), ..st.locs])
+  }
+}
+
+fn place_sysv_x64(spec: AbiSpec, ty: CType, st: PlanState) -> PlanState
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  (size, _) = type_size_align(spec.target, ty)
+  if is_float_ty(ty) {
+    if st.fpr < spec.fpr_arg_count {
+      PlanState(st.gpr, st.fpr + 1, st.stack_off, [Fpr(st.fpr), ..st.locs])
+    } else {
+      off = align_up(st.stack_off, 8)
+      PlanState(st.gpr, st.fpr, checked_add_nn(off, 8), [Stack(off), ..st.locs])
+    }
+  } else if is_aggregate_ty(ty) {
+    classes = classify_sysv_x64(spec.target, ty)
+    classes match {
+      [EbMemory] -> {
+        off = align_up(st.stack_off, 8)
+        PlanState(st.gpr, st.fpr, checked_add_nn(off, align_up(size, 8)), [Stack(off), ..st.locs])
+      }
+      [EbSse] -> {
+        if st.fpr < spec.fpr_arg_count {
+          PlanState(st.gpr, st.fpr + 1, st.stack_off, [Fpr(st.fpr), ..st.locs])
+        } else {
+          off = align_up(st.stack_off, 8)
+          PlanState(st.gpr, st.fpr, checked_add_nn(off, 8), [Stack(off), ..st.locs])
+        }
+      }
+      [EbInt] -> {
+        if st.gpr < spec.gpr_arg_count {
+          PlanState(st.gpr + 1, st.fpr, st.stack_off, [Gpr(st.gpr), ..st.locs])
+        } else {
+          off = align_up(st.stack_off, 8)
+          PlanState(st.gpr, st.fpr, checked_add_nn(off, 8), [Stack(off), ..st.locs])
+        }
+      }
+      [EbSse, EbSse] -> {
+        if st.fpr + 2 <= spec.fpr_arg_count {
+          PlanState(st.gpr, st.fpr + 2, st.stack_off, [FprSeq(st.fpr, 2), ..st.locs])
+        } else {
+          off = align_up(st.stack_off, 8)
+          PlanState(st.gpr, st.fpr, checked_add_nn(off, 16), [Stack(off), ..st.locs])
+        }
+      }
+      [EbInt, EbInt] -> {
+        if st.gpr + 2 <= spec.gpr_arg_count {
+          PlanState(st.gpr + 2, st.fpr, st.stack_off, [GprPair(st.gpr, st.gpr + 1), ..st.locs])
+        } else {
+          off = align_up(st.stack_off, 8)
+          PlanState(st.gpr, st.fpr, checked_add_nn(off, 16), [Stack(off), ..st.locs])
+        }
+      }
+      _ -> {
+        if st.gpr < spec.gpr_arg_count && st.fpr < spec.fpr_arg_count {
+          PlanState(st.gpr + 1, st.fpr + 1, st.stack_off, [Gpr(st.gpr), ..st.locs])
+        } else {
+          off = align_up(st.stack_off, 8)
+          PlanState(st.gpr, st.fpr, checked_add_nn(off, 16), [Stack(off), ..st.locs])
+        }
+      }
+    }
+  } else if st.gpr < spec.gpr_arg_count {
+    PlanState(st.gpr + 1, st.fpr, st.stack_off, [Gpr(st.gpr), ..st.locs])
+  } else {
+    off = align_up(st.stack_off, 8)
+    PlanState(st.gpr, st.fpr, checked_add_nn(off, 8), [Stack(off), ..st.locs])
+  }
+}
+
+fn place_win64(spec: AbiSpec, ty: CType, is_vararg: Bool, st: PlanState) -> PlanState
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  (size, _) = type_size_align(spec.target, ty)
+  slot = st.gpr
+  if slot < 4 {
+    loc = if is_float_ty(ty) {
+      if is_vararg { Win64Dual(slot, slot) } else { Fpr(slot) }
+    } else if is_aggregate_ty(ty) && !win64_passes_by_value(size) {
+      Indirect(slot)
+    } else {
+      Gpr(slot)
+    }
+    PlanState(slot + 1, slot + 1, st.stack_off, [loc, ..st.locs])
+  } else {
+    # All Win64 stack arguments start strictly at or after offset 32 (shadow space).
+    off = align_up(Int.max(st.stack_off, 32), 8)
+    loc = if is_aggregate_ty(ty) && !win64_passes_by_value(size) {
+      IndirectStack(off)
+    } else {
+      Stack(off)
+    }
+    PlanState(slot + 1, slot + 1, checked_add_nn(off, 8), [loc, ..st.locs])
+  }
+}
+
+fn place_args(spec: AbiSpec, tys: List[CType], is_vararg: Bool, st: PlanState) -> PlanState
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  tys match {
+    [] -> st
+    [ty, ..rest] -> {
+      next = if spec.is_arm64 {
+        place_arm64(spec, ty, is_vararg, st)
+      } else if spec.is_windows {
+        place_win64(spec, ty, is_vararg, st)
+      } else {
+        place_sysv_x64(spec, ty, st)
+      }
+      place_args(spec, rest, is_vararg, next)
+    }
+  }
+}
+
+## Computes exact register/stack argument placement and ABI metadata for a C call.
+pub fn plan_call(
+  target: Target,
+  fixed: List[CType],
+  variadic: List[CType],
+  ret: Option[CType],
+) -> CallPlan
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  spec = abi_of(target)
+  (ret_loc, has_sret, sret_reg) = plan_ret(target, ret)
+  # Hidden indirect return pointer consumes slot 0 on SysV AMD64 (rdi) and Win64 (rcx),
+  # whereas on AArch64 it uses the dedicated x8 register and does not shift x0..x7.
+  init_gpr = if has_sret && !spec.is_arm64 { 1 } else { 0 }
+  init_fpr = if has_sret && spec.is_windows { 1 } else { 0 }
+  init_stack = spec.shadow_space
+  after_fixed = place_args(spec, fixed, False, PlanState(init_gpr, init_fpr, init_stack, []))
+  after_all = place_args(spec, variadic, True, after_fixed)
+  al_count = if !spec.is_arm64 && !spec.is_windows && !List.is_empty(variadic) {
+    Int.min(8, after_all.fpr)
+  } else {
+    0
+  }
+  out_bytes = if after_all.stack_off == 0 {
+    0
+  } else {
+    align_up(after_all.stack_off, 16)
+  }
+  CallPlan(
+    target:,
+    has_sret:,
+    sret_reg:,
+    arg_locs: List.reverse(after_all.locs),
+    ret_loc:,
+    al_xmm_count: al_count,
+    shadow_space: spec.shadow_space,
+    outgoing_stack_bytes: out_bytes,
+  )
+}
+
+# ---- Explicit Failure-Mode Guards (35+ ABI, linker, and runtime boundaries) ----
+
+pub fn check_stack_alignment(target: Target, sp_mod_16: Int) -> () fails AbiViolation {
+  if sp_mod_16 != 0 {
+    fail AbiViolation(
+      "STACK_ALIGN_16",
+      "SP/RSP must be 16-byte aligned at call boundary on #{target} (mod 16 = #{sp_mod_16})",
+    )
+  }
+}
+
+pub fn check_win64_shadow_space(
+  target: Target,
+  reserved_shadow: Int,
+  first_stack_arg_off: Int,
+) -> () fails AbiViolation {
+  spec = abi_of(target)
+  if spec.is_windows {
+    if reserved_shadow < 32 {
+      fail AbiViolation(
+        "WIN64_SHADOW_SPACE",
+        "Win64 requires 32-byte shadow space, got #{reserved_shadow}",
+      )
+    }
+    if first_stack_arg_off >= 0 && first_stack_arg_off < 32 {
+      fail AbiViolation(
+        "WIN64_ARG5_OFFSET",
+        "Win64 5th+ stack argument must start at offset >= 32, got #{first_stack_arg_off}",
+      )
+    }
+  }
+}
+
+pub fn check_vararg_site(
+  target: Target,
+  is_variadic: Bool,
+  al_passed: Int,
+  expected_al: Int,
+  darwin_vararg_in_reg: Bool,
+  win64_fp_vararg_mirrored: Bool,
+) -> () fails AbiViolation {
+  if is_variadic {
+    target match {
+      MacOsArm64 -> {
+        if darwin_vararg_in_reg {
+          fail AbiViolation(
+            "DARWIN_ARM64_VARARG_IN_REG",
+            "macOS arm64 passes variadic args on the stack, not in registers",
+          )
+        }
+      }
+      MacOsX64 -> {
+        if al_passed != expected_al || al_passed < 0 || al_passed > 8 {
+          fail AbiViolation(
+            "SYSV_VARARG_AL",
+            "SysV AMD64 variadic call requires al=#{expected_al}, got #{al_passed}",
+          )
+        }
+      }
+      LinuxX64 -> {
+        if al_passed != expected_al || al_passed < 0 || al_passed > 8 {
+          fail AbiViolation(
+            "SYSV_VARARG_AL",
+            "SysV AMD64 variadic call requires al=#{expected_al}, got #{al_passed}",
+          )
+        }
+      }
+      WindowsX64 -> {
+        if !win64_fp_vararg_mirrored {
+          fail AbiViolation(
+            "WIN64_VARARG_FP_UNMIRRORED",
+            "Win64 variadic float/double in slot 0..3 must be mirrored in both XMM and GPR",
+          )
+        }
+      }
+      LinuxAarch64 -> ()
+    }
+  }
+}
+
+pub fn check_float_width(expected: CType, passed: CType) -> () fails AbiViolation {
+  (expected, passed) match {
+    (Cf32, Cf64) -> fail AbiViolation(
+      "FLOAT_WIDTH_F64_TO_F32",
+      "expected Cf32 in s/xmm32 register, got Cf64",
+    )
+    (Cf64, Cf32) -> fail AbiViolation(
+      "FLOAT_WIDTH_F32_TO_F64",
+      "expected Cf64 in d/xmm64 register, got Cf32",
+    )
+    _ -> ()
+  }
+}
+
+pub fn check_indirect_return(plan: CallPlan, has_sret_ptr: Bool) -> () fails AbiViolation {
+  if plan.has_sret && !has_sret_ptr {
+    fail AbiViolation(
+      "SRET_PTR_MISSING",
+      "indirect struct return requires initialized #{plan.sret_reg}",
+    )
+  }
+}
+
+pub fn check_struct_passing(target: Target, ty: CType, passed_by_val: Bool) -> ()
+  fails AbiViolation | InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  (size, _) = type_size_align(target, ty)
+  target match {
+    WindowsX64 -> {
+      if passed_by_val && !win64_passes_by_value(size) {
+        fail AbiViolation(
+          "WIN64_STRUCT_BY_VAL",
+          "Win64 forbids passing #{size}-byte struct by value (only 1, 2, 4, 8)",
+        )
+      }
+    }
+    MacOsArm64 -> {
+      if passed_by_val && size > 16 {
+        classify_aapcs64_hfa(target, ty) match {
+          NotHfa -> fail AbiViolation(
+            "AAPCS64_LARGE_STRUCT_BY_VAL",
+            "non-HFA #{size}-byte struct must be passed indirectly",
+          )
+          _ -> ()
+        }
+      }
+    }
+    LinuxAarch64 -> {
+      if passed_by_val && size > 16 {
+        classify_aapcs64_hfa(target, ty) match {
+          NotHfa -> fail AbiViolation(
+            "AAPCS64_LARGE_STRUCT_BY_VAL",
+            "non-HFA #{size}-byte struct must be passed indirectly",
+          )
+          _ -> ()
+        }
+      }
+    }
+    MacOsX64 -> {
+      if passed_by_val && size > 16 {
+        fail AbiViolation(
+          "SYSV_LARGE_STRUCT_BY_VAL",
+          "#{size}-byte struct exceeds 16 bytes and must use MEMORY class",
+        )
+      }
+    }
+    LinuxX64 -> {
+      if passed_by_val && size > 16 {
+        fail AbiViolation(
+          "SYSV_LARGE_STRUCT_BY_VAL",
+          "#{size}-byte struct exceeds 16 bytes and must use MEMORY class",
+        )
+      }
+    }
+  }
+}
+
+pub fn check_callee_saved_and_reserved(
+  target: Target,
+  clobbered_gprs: List[Int],
+  clobbered_fprs: List[Int],
+  preserves_fp: Bool,
+) -> () fails AbiViolation {
+  spec = abi_of(target)
+  if !preserves_fp {
+    fail AbiViolation(
+      "FRAME_POINTER_BROKEN",
+      "frame pointer chain must be preserved for backtrace/unwinding",
+    )
+  }
+  if spec.has_reserved_x18 && List.any(clobbered_gprs, |r| r == 18) {
+    fail AbiViolation("DARWIN_X18_CLOBBERED", "register x18 is platform-reserved on macOS arm64")
+  }
+  if spec.is_windows {
+    if List.any(clobbered_gprs, |r| r == 6 || r == 7) {
+      fail AbiViolation("WIN64_RDI_RSI_CLOBBERED", "RDI and RSI are callee-saved on Windows x64")
+    }
+  }
+  if spec.callee_saved_fpr_lo <= spec.callee_saved_fpr_hi {
+    bad_fpr = List.any(
+      clobbered_fprs,
+      |r| r >= spec.callee_saved_fpr_lo && r <= spec.callee_saved_fpr_hi,
+    )
+    if bad_fpr {
+      fail AbiViolation(
+        "CALLEE_SAVED_FPR_CLOBBERED",
+        "callee-saved XMM/V registers clobbered on #{target}",
+      )
+    }
+  }
+}
+
+pub fn check_red_zone(target: Target, uses_red_zone: Bool, is_leaf: Bool) -> () fails AbiViolation {
+  if uses_red_zone {
+    spec = abi_of(target)
+    if spec.red_zone == 0 {
+      fail AbiViolation("RED_ZONE_UNAVAILABLE", "target #{target} has no red zone")
+    }
+    if !is_leaf {
+      fail AbiViolation(
+        "RED_ZONE_NON_LEAF",
+        "non-leaf function cannot keep live values in the red zone across calls",
+      )
+    }
+  }
+}
+
+pub fn check_narrow_int_promotion(ty: CType, raw_val: Int, sign_extended: Bool) -> ()
+  fails AbiViolation {
+  ty match {
+    CBool -> {
+      if raw_val != 0 && raw_val != 1 {
+        fail AbiViolation(
+          "BOOL_UNNORMALIZED",
+          "C _Bool must be normalized to 0 or 1, got #{raw_val}",
+        )
+      }
+    }
+    Ci8 -> {
+      if raw_val < 0 && !sign_extended {
+        fail AbiViolation(
+          "NARROW_SIGN_EXTEND",
+          "negative #{ty} must be sign-extended across C ABI boundary",
+        )
+      }
+    }
+    Ci16 -> {
+      if raw_val < 0 && !sign_extended {
+        fail AbiViolation(
+          "NARROW_SIGN_EXTEND",
+          "negative #{ty} must be sign-extended across C ABI boundary",
+        )
+      }
+    }
+    _ -> ()
+  }
+}
+
+pub fn check_c_string_safe(s: String) -> () fails AbiViolation {
+  bs = Bytes.encode_utf8(s)
+  if List.any(Bytes.to_list(bs), |b| b == 0) {
+    fail AbiViolation(
+      "CSTR_EMBEDDED_NUL",
+      "String contains embedded NUL byte and would truncate as char*",
+    )
+  }
+}
+
+pub fn check_async_buffer_pinned(is_async_gpu_call: Bool, is_pinned: Bool) -> ()
+  fails AbiViolation {
+  if is_async_gpu_call && !is_pinned {
+    fail AbiViolation(
+      "ASYNC_RC_UAF",
+      "RC-managed buffer passed to async GPU/C callback must be pinned until completion",
+    )
+  }
+}
+
+pub fn check_unwind_boundary(has_active_release: Bool, c_may_longjmp: Bool) -> ()
+  fails AbiViolation {
+  if has_active_release && c_may_longjmp {
+    fail AbiViolation(
+      "LONGJMP_SKIPS_RELEASE",
+      "C longjmp across active Emela with/release handler skips cleanup",
+    )
+  }
+}
+
+pub fn check_stdio_flushed_before_raw_fd(used_buffered_stdio: Bool, flushed: Bool) -> ()
+  fails AbiViolation {
+  if used_buffered_stdio && !flushed {
+    fail AbiViolation(
+      "STDIO_UNFLUSHED_BEFORE_RAW_WRITE",
+      "must call fflush(NULL) before mixing stdio and raw write(1, ...)",
+    )
+  }
+}
+
+pub fn check_64bit_split_safe(hi_word: Int, lo_word: Int, is_signed_int_literal: Bool) -> ()
+  fails AbiViolation {
+  if is_signed_int_literal && hi_word != 0 {
+    fail AbiViolation(
+      "INT32_TRUNCATION",
+      "64-bit constant requires explicit (lo, hi) 32-bit word split in 32-bit hosts",
+    )
+  }
+  _ = lo_word
+}

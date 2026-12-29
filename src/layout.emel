@@ -1,0 +1,444 @@
+# Overflow-safe C ABI alignment, struct/union layout, and aggregate classifiers.
+
+import Target.{Target, abi_of}
+import Std.Set.{Set}
+
+pub const MAX_INT: Int = 2147483647
+
+pub error InvalidAlign(align: Int) derive Eq, Show
+pub error NegativeOffset(value: Int) derive Eq, Show
+pub error SizeOverflow(lhs: Int, rhs: Int) derive Eq, Show
+pub error EmptyAggregate derive Eq, Show
+pub error ZeroArrayLen(len: Int) derive Eq, Show
+pub error DuplicateField(name: String) derive Eq, Show
+pub error UnknownField(name: String) derive Eq, Show
+
+pub enum CType {
+  Ci8
+  Cu8
+  Ci16
+  Cu16
+  Ci32
+  Cu32
+  Ci64
+  Cu64
+  CLong
+  CULong
+  Cf32
+  Cf64
+  CBool
+  Ptr
+  CArray(CType, Int)
+  CStruct(List[CField])
+  CUnion(List[CField])
+} derive Eq, Show
+
+pub type CField(name: String, ty: CType) derive Eq, Show
+
+pub type FieldOffset(name: String, offset: Int, size: Int, align: Int) derive Eq, Show
+
+pub type AggregateLayout(size: Int, align: Int, fields: List[FieldOffset], padding_bytes: Int)
+  derive Eq, Show
+
+pub enum HfaKind {
+  NotHfa
+  HfaF32(Int)
+  HfaF64(Int)
+} derive Eq, Show
+
+pub enum EightbyteClass {
+  EbInt
+  EbSse
+  EbMemory
+} derive Eq, Show
+
+## True iff `n` is a positive power of two (within 32-bit signed Int).
+pub fn is_power_of_two(n: Int) -> Bool {
+  if n <= 0 { False } else { Int.bit_and(n, n - 1) == 0 }
+}
+
+## Checks `a + b <= MAX_INT` for non-negative `a, b`.
+pub fn checked_add_nn(a: Int, b: Int) -> Int fails NegativeOffset | SizeOverflow {
+  if a < 0 { fail NegativeOffset(value: a) }
+  if b < 0 { fail NegativeOffset(value: b) }
+  if a > MAX_INT - b { fail SizeOverflow(lhs: a, rhs: b) }
+  a + b
+}
+
+## Overflow-safe `align_up` for non-negative `n` and positive power-of-two `align`.
+pub fn align_up(n: Int, align: Int) -> Int
+  fails InvalidAlign | NegativeOffset | SizeOverflow {
+  if !is_power_of_two(align) { fail InvalidAlign(align:) }
+  if n < 0 { fail NegativeOffset(value: n) }
+  pad_max = align - 1
+  if n > MAX_INT - pad_max { fail SizeOverflow(lhs: n, rhs: align) }
+  (n + pad_max) / align * align
+}
+
+## Returns `(size, align)` of `ty` under `target` (respecting LP64 vs LLP64 for `CLong`/`CULong`).
+pub fn type_size_align(target: Target, ty: CType) -> (Int, Int)
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  spec = abi_of(target)
+  ty match {
+    Ci8    -> (1, 1)
+    Cu8    -> (1, 1)
+    CBool  -> (1, 1)
+    Ci16   -> (2, 2)
+    Cu16   -> (2, 2)
+    Ci32   -> (4, 4)
+    Cu32   -> (4, 4)
+    Cf32   -> (4, 4)
+    Ci64   -> (8, 8)
+    Cu64   -> (8, 8)
+    Cf64   -> (8, 8)
+    Ptr    -> (8, 8)
+    CLong  -> (spec.c_long_size, spec.c_long_size)
+    CULong -> (spec.c_long_size, spec.c_long_size)
+    CArray(elem, len) -> {
+      if len <= 0 { fail ZeroArrayLen(len:) }
+      (esize, ealign) = type_size_align(target, elem)
+      if esize > 0 && len > MAX_INT / esize { fail SizeOverflow(lhs: esize, rhs: len) }
+      (esize * len, ealign)
+    }
+    CStruct(fields) -> {
+      lay = layout_struct(target, fields)
+      (lay.size, lay.align)
+    }
+    CUnion(fields) -> {
+      lay = layout_union(target, fields)
+      (lay.size, lay.align)
+    }
+  }
+}
+
+## Computes C struct layout with natural alignment, duplicate detection, and overflow guards.
+pub fn layout_struct(target: Target, fields: List[CField]) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  if List.is_empty(fields) { fail EmptyAggregate }
+  (cur, max_align, pad_total, _, offsets_rev) = layout_struct_go(
+    target,
+    fields,
+    0,
+    1,
+    0,
+    Set.empty(),
+    [],
+  )
+  size = align_up(cur, max_align)
+  tail_pad = size - cur
+  AggregateLayout(
+    size:,
+    align: max_align,
+    fields: List.reverse(offsets_rev),
+    padding_bytes: checked_add_nn(pad_total, tail_pad),
+  )
+}
+
+fn layout_struct_go(
+  target: Target,
+  fields: List[CField],
+  cur: Int,
+  max_align: Int,
+  pad_total: Int,
+  seen: Set[String],
+  acc: List[FieldOffset],
+) -> (Int, Int, Int, Set[String], List[FieldOffset])
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  fields match {
+    [] -> (cur, max_align, pad_total, seen, acc)
+    [f, ..rest] -> {
+      if Set.contains(seen, f.name) { fail DuplicateField(name: f.name) }
+      (fsize, falign) = type_size_align(target, f.ty)
+      offset = align_up(cur, falign)
+      pad = offset - cur
+      next_cur = checked_add_nn(offset, fsize)
+      next_max = Int.max(max_align, falign)
+      next_pad = checked_add_nn(pad_total, pad)
+      entry = FieldOffset(name: f.name, offset:, size: fsize, align: falign)
+      layout_struct_go(
+        target,
+        rest,
+        next_cur,
+        next_max,
+        next_pad,
+        Set.insert(seen, f.name),
+        [entry, ..acc],
+      )
+    }
+  }
+}
+
+## Computes C union layout (every field starts at offset 0).
+pub fn layout_union(target: Target, fields: List[CField]) -> AggregateLayout
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  if List.is_empty(fields) { fail EmptyAggregate }
+  (max_size, max_align, _, offsets_rev) = layout_union_go(target, fields, 0, 1, Set.empty(), [])
+  size = align_up(max_size, max_align)
+  AggregateLayout(
+    size:,
+    align: max_align,
+    fields: List.reverse(offsets_rev),
+    padding_bytes: size - max_size,
+  )
+}
+
+fn layout_union_go(
+  target: Target,
+  fields: List[CField],
+  max_size: Int,
+  max_align: Int,
+  seen: Set[String],
+  acc: List[FieldOffset],
+) -> (Int, Int, Set[String], List[FieldOffset])
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  fields match {
+    [] -> (max_size, max_align, seen, acc)
+    [f, ..rest] -> {
+      if Set.contains(seen, f.name) { fail DuplicateField(name: f.name) }
+      (fsize, falign) = type_size_align(target, f.ty)
+      entry = FieldOffset(name: f.name, offset: 0, size: fsize, align: falign)
+      layout_union_go(
+        target,
+        rest,
+        Int.max(max_size, fsize),
+        Int.max(max_align, falign),
+        Set.insert(seen, f.name),
+        [entry, ..acc],
+      )
+    }
+  }
+}
+
+## Looks up a field's byte offset in `layout`.
+pub fn field_offset(layout: AggregateLayout, name: String) -> Int fails UnknownField {
+  lookup_field(layout.fields, name)
+}
+
+fn lookup_field(fields: List[FieldOffset], name: String) -> Int fails UnknownField {
+  fields match {
+    []          -> fail UnknownField(name:)
+    [f, ..rest] -> if f.name == name { f.offset } else { lookup_field(rest, name) }
+  }
+}
+
+fn is_aggregate(ty: CType) -> Bool {
+  ty match {
+    CStruct(_)   -> True
+    CUnion(_)    -> True
+    CArray(_, _) -> True
+    _            -> False
+  }
+}
+
+## Classifies `ty` as an AAPCS64 Homogeneous Floating-Point Aggregate (1..=4 Cf32 or Cf64 leaves).
+pub fn classify_aapcs64_hfa(target: Target, ty: CType) -> HfaKind {
+  if !is_aggregate(ty) {
+    NotHfa
+  } else {
+    flatten_hfa(ty) match {
+      Some((True, n)) where n >= 1 && n <= 4  -> HfaF32(n)
+      Some((False, n)) where n >= 1 && n <= 4 -> HfaF64(n)
+      _                                       -> NotHfa
+    }
+  }
+}
+
+# Returns Some((is_f32, count)) iff every scalar leaf matches a single float width and count <= 4.
+fn flatten_hfa(ty: CType) -> Option[(Bool, Int)] {
+  ty match {
+    Cf32            -> Some((True, 1))
+    Cf64            -> Some((False, 1))
+    CArray(elem, len) -> {
+      if len <= 0 {
+        None
+      } else {
+        flatten_hfa(elem) match {
+          Some((is_f32, k)) -> {
+            total = k * len
+            if total <= 4 && k <= 4 { Some((is_f32, total)) } else { None }
+          }
+          None -> None
+        }
+      }
+    }
+    CStruct(fields) -> flatten_hfa_fields(fields, None)
+    CUnion(fields)  -> flatten_hfa_union(fields)
+    _               -> None
+  }
+}
+
+fn flatten_hfa_fields(fields: List[CField], acc: Option[(Bool, Int)]) -> Option[(Bool, Int)] {
+  fields match {
+    [] -> acc
+    [f, ..rest] -> {
+      flatten_hfa(f.ty) match {
+        None -> None
+        Some((w, k)) -> acc match {
+          None -> if k <= 4 { flatten_hfa_fields(rest, Some((w, k))) } else { None }
+          Some((aw, ak)) -> {
+            if aw == w && ak + k <= 4 {
+              flatten_hfa_fields(rest, Some((aw, ak + k)))
+            } else {
+              None
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn flatten_hfa_union(fields: List[CField]) -> Option[(Bool, Int)] {
+  fields match {
+    [] -> None
+    [first, ..rest] -> flatten_hfa(first.ty) match {
+      None         -> None
+      Some((w, k)) -> if k <= 4 { flatten_hfa_union_go(rest, w, k) } else { None }
+    }
+  }
+}
+
+fn flatten_hfa_union_go(fields: List[CField], w: Bool, max_k: Int) -> Option[(Bool, Int)] {
+  fields match {
+    [] -> Some((w, max_k))
+    [f, ..rest] -> flatten_hfa(f.ty) match {
+      None -> None
+      Some((fw, fk)) -> {
+        if fw == w && fk <= 4 {
+          flatten_hfa_union_go(rest, w, Int.max(max_k, fk))
+        } else {
+          None
+        }
+      }
+    }
+  }
+}
+
+fn merge_eb(a: Option[EightbyteClass], b: EightbyteClass) -> Option[EightbyteClass] {
+  a match {
+    None           -> Some(b)
+    Some(EbMemory) -> Some(EbMemory)
+    Some(EbInt)    -> Some(EbInt)
+    Some(EbSse) -> b match {
+      EbInt    -> Some(EbInt)
+      EbMemory -> Some(EbMemory)
+      EbSse    -> Some(EbSse)
+    }
+  }
+}
+
+fn sysv_leaf_class(ty: CType) -> EightbyteClass {
+  ty match {
+    Cf32 -> EbSse
+    Cf64 -> EbSse
+    _    -> EbInt
+  }
+}
+
+fn classify_sysv_leaves(
+  target: Target,
+  ty: CType,
+  base: Int,
+  c0: Option[EightbyteClass],
+  c1: Option[EightbyteClass],
+) -> (Option[EightbyteClass], Option[EightbyteClass])
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  ty match {
+    CStruct(fields) -> {
+      lay = layout_struct(target, fields)
+      classify_sysv_field_list(target, fields, lay.fields, base, c0, c1)
+    }
+    CUnion(fields) -> classify_sysv_union_list(target, fields, base, c0, c1)
+    CArray(elem, len) -> {
+      (esize, _) = type_size_align(target, elem)
+      classify_sysv_array(target, elem, esize, len, 0, base, c0, c1)
+    }
+    _ -> {
+      cls = sysv_leaf_class(ty)
+      if base < 8 { (merge_eb(c0, cls), c1) } else { (c0, merge_eb(c1, cls)) }
+    }
+  }
+}
+
+fn classify_sysv_field_list(
+  target: Target,
+  fields: List[CField],
+  offs: List[FieldOffset],
+  base: Int,
+  c0: Option[EightbyteClass],
+  c1: Option[EightbyteClass],
+) -> (Option[EightbyteClass], Option[EightbyteClass])
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  (fields, offs) match {
+    ([f, ..frest], [fo, ..orest]) -> {
+      (n0, n1) = classify_sysv_leaves(target, f.ty, base + fo.offset, c0, c1)
+      classify_sysv_field_list(target, frest, orest, base, n0, n1)
+    }
+    _ -> (c0, c1)
+  }
+}
+
+fn classify_sysv_union_list(
+  target: Target,
+  fields: List[CField],
+  base: Int,
+  c0: Option[EightbyteClass],
+  c1: Option[EightbyteClass],
+) -> (Option[EightbyteClass], Option[EightbyteClass])
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  fields match {
+    [] -> (c0, c1)
+    [f, ..rest] -> {
+      (n0, n1) = classify_sysv_leaves(target, f.ty, base, c0, c1)
+      classify_sysv_union_list(target, rest, base, n0, n1)
+    }
+  }
+}
+
+fn classify_sysv_array(
+  target: Target,
+  elem: CType,
+  esize: Int,
+  len: Int,
+  idx: Int,
+  base: Int,
+  c0: Option[EightbyteClass],
+  c1: Option[EightbyteClass],
+) -> (Option[EightbyteClass], Option[EightbyteClass])
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  if idx >= len {
+    (c0, c1)
+  } else {
+    (n0, n1) = classify_sysv_leaves(target, elem, base + idx * esize, c0, c1)
+    classify_sysv_array(target, elem, esize, len, idx + 1, base, n0, n1)
+  }
+}
+
+## Classifies an aggregate under SysV AMD64 eightbyte rules (`> 16` bytes -> `[EbMemory]`).
+pub fn classify_sysv_x64(target: Target, ty: CType) -> List[EightbyteClass]
+  fails InvalidAlign | NegativeOffset | SizeOverflow | EmptyAggregate | ZeroArrayLen | DuplicateField {
+  (size, _) = type_size_align(target, ty)
+  if size > 16 {
+    [EbMemory]
+  } else {
+    (c0, c1) = classify_sysv_leaves(target, ty, 0, None, None)
+    part0 = c0 match {
+      Some(c) -> [c]
+      None    -> []
+    }
+    part1 = if size > 8 {
+      c1 match {
+        Some(c) -> [c]
+        None    -> []
+      }
+    } else {
+      []
+    }
+    List.append(part0, part1)
+  }
+}
+
+## Win64 passes aggregates by value strictly for sizes 1, 2, 4, or 8 bytes.
+pub fn win64_passes_by_value(size: Int) -> Bool {
+  size == 1 || size == 2 || size == 4 || size == 8
+}

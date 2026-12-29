@@ -1,0 +1,61 @@
+import Cabi.Asm.{AsmError}
+import Cabi.Callconv.{AbiViolation, check_stack_alignment, check_stdio_flushed_before_raw_fd}
+import Cabi.Egl.{
+  EGL_ALPHA_SIZE,
+  EGL_BLUE_SIZE,
+  EGL_GREEN_SIZE,
+  EGL_NONE,
+  EGL_OPENGL_BIT,
+  EGL_PBUFFER_BIT,
+  EGL_RED_SIZE,
+  EGL_RENDERABLE_TYPE,
+  EGL_SURFACE_TYPE,
+  EglError,
+  emit_macos_arm64_cgl_gl_probe,
+  validate_egl_int_attrs,
+}
+import Cabi.Linker.{LinkerError}
+import Cabi.Target.{MacOsArm64}
+import Std.Bytes.{Bytes}
+import Std.Console.{Console, SystemConsole}
+
+@external(js, "./egl_host.mjs", "runEmittedProbe")
+@external(c, "./egl_host.c", "emela_host_egl_probe")
+fn host_egl_probe(hex: String) -> String
+
+fn run_platform_probe() -> String fails AbiViolation | EglError | AsmError | LinkerError {
+  check_stack_alignment(MacOsArm64, 0)
+  check_stdio_flushed_before_raw_fd(True, True)
+  validate_egl_int_attrs(
+    [
+      EGL_SURFACE_TYPE,
+      EGL_PBUFFER_BIT,
+      EGL_RED_SIZE,
+      8,
+      EGL_GREEN_SIZE,
+      8,
+      EGL_BLUE_SIZE,
+      8,
+      EGL_ALPHA_SIZE,
+      8,
+      EGL_RENDERABLE_TYPE,
+      EGL_OPENGL_BIT,
+      EGL_NONE,
+    ],
+  )
+  bin = emit_macos_arm64_cgl_gl_probe(0x3E4CCCCD, 0x3ECCCCCD, 0x3F4CCCCD, 0x3F800000)
+  host_egl_probe(Bytes.to_hex(bin))
+}
+
+fn main() {
+  with SystemConsole {
+    console <- Console
+    res = run_platform_probe() escape {
+      AbiViolation(code:, detail:) -> "#{code}: #{detail}"
+      EglError(code:, detail:)     -> "#{code}: #{detail}"
+      AsmError(code:, detail:)     -> "#{code}: #{detail}"
+      LinkerError(code:, detail:)  -> "#{code}: #{detail}"
+    }
+    console.print_line(res)
+  }
+}

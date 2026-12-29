@@ -1,0 +1,106 @@
+import Asm.{
+  AsmError,
+  Gp,
+  Rax,
+  Rdi,
+  Reg8,
+  Sp,
+  Xzr,
+  a64_check_adrp_delta,
+  a64_code_sp_vs_xzr,
+  a64_encode_adrp,
+  a64_encode_ldr64,
+  a64_encode_str64,
+  a64_encode_sub_sp,
+  a64_finish,
+  a64_imm32,
+  a64_mov,
+  a64_new,
+  a64_ret,
+  a64_sub_sp,
+  byte_at,
+  read_u32_le,
+  u32,
+  x64_check_frame_align,
+  x64_finish,
+  x64_mov_al_imm8,
+  x64_mov_m8_idx_r,
+  x64_mov_mr64,
+  x64_new,
+  x64_ret,
+  Rsp,
+}
+import Std.Bytes.{Bytes}
+
+@test
+fn aarch64_sp_vs_xzr_and_alignment_guards() {
+  # ADD X19, SP, #0 vs ORR X19, XZR, XZR must never collide!
+  w_sp = a64_code_sp_vs_xzr(True, 19)
+  w_xzr = a64_code_sp_vs_xzr(False, 19)
+  assert w_sp != w_xzr
+  assert w_sp == u32(0x9100, 0x03F3)
+  assert w_xzr == u32(0xAA1F, 0x03F3)
+
+  # Passing X(31) as a general-purpose register must fail!
+  e31 = Some(a64_imm32(a64_new(), Gp(31), 1)) escape { AsmError("A64_BAD_REG", _) -> None }
+  assert Option.is_none(e31)
+
+  # Unaligned SUB SP must fail!
+  esp = Some(a64_encode_sub_sp(8)) escape { AsmError("A64_SP_ALIGN", _) -> None }
+  assert esp == None
+  assert a64_encode_sub_sp(64) == u32(0xD101, 0x03FF)
+
+  # Unaligned LDR64 / STR64 offsets must fail!
+  eld = Some(a64_encode_ldr64(0, 31, 4)) escape { AsmError("A64_LDR64_OFF", _) -> None }
+  assert eld == None
+  est = Some(a64_encode_str64(0, 31, 32768)) escape { AsmError("A64_STR64_OFF", _) -> None }
+  assert est == None
+
+  # Storing to XZR base must fail!
+  exzr = Some(a64_mov(a64_new(), Sp, Xzr)) escape { AsmError("A64_SP_AS_GP", _) -> None }
+  assert Option.is_none(exzr)
+
+  # ADRP range guard
+  assert a64_check_adrp_delta(0x1000, 0x4000) == 3
+  assert a64_encode_adrp(16, 3) == u32(0xF000, 0x0010)
+  eadrp = Some(a64_encode_adrp(0, 1048576)) escape { AsmError("A64_ADRP_RANGE", _) -> None }
+  assert eadrp == None
+
+  # End-to-end AArch64 function assembly
+  b = a64_new() |> a64_sub_sp(16) |> a64_mov(Gp(0), Sp) |> a64_ret()
+  (text, rodata) = a64_finish(b, 0)
+  assert Bytes.size(text) == 12
+  assert Bytes.size(rodata) == 0
+  assert read_u32_le(text, 8) == u32(0xD65F, 0x03C0)
+}
+
+@test
+fn x86_64_frame_align_al_and_sib_guards() {
+  # On entry after `call`, RSP % 16 == 8.
+  x64_check_frame_align(6, 88)
+  x64_check_frame_align(8, 0x468)
+
+  ebad = Some(x64_check_frame_align(6, 80)) escape { AsmError("X64_RSP_ALIGN", _) -> None }
+  assert ebad == None
+
+  eal = Some(x64_mov_al_imm8(x64_new(), 9)) escape { AsmError("X64_BAD_AL", _) -> None }
+  assert Option.is_none(eal)
+
+  b_al = x64_new() |> x64_mov_al_imm8(2) |> x64_ret()
+  (t_al, _) = x64_finish(b_al, 0)
+  assert byte_at(t_al, 0) == 0xB0
+  assert byte_at(t_al, 1) == 2
+  assert byte_at(t_al, 2) == 0xC3
+
+  # SIB encoding with RSP as index must fail!
+  esib = Some(x64_mov_m8_idx_r(x64_new(), Rdi, Rsp, Rax)) escape {
+    AsmError("X64_SIB_BASE", _) -> None
+  }
+  assert Option.is_none(esib)
+
+  # RSP-based mov must include 0x24 SIB byte
+  b_mr = x64_new() |> x64_mov_mr64(Rsp, 0x20, Reg8)
+  (t_mr, _) = x64_finish(b_mr, 0)
+  assert byte_at(t_mr, 3) == 0x24
+  assert byte_at(t_mr, 4) == 0x20
+}

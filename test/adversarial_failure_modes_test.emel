@@ -1,0 +1,665 @@
+# Dedicated adversarial regression suite covering 35+ C ABI, assembler, linker,
+# EGL/Vulkan/CUDA, and Emela runtime boundary failure modes.
+
+import Asm.{
+  AsmError,
+  Gp,
+  Rax,
+  Rdi,
+  Rsp,
+  Sp,
+  Xzr,
+  a64_check_adrp_delta,
+  a64_code_sp_vs_xzr,
+  a64_encode_adrp,
+  a64_encode_ldr64,
+  a64_encode_sub_sp,
+  a64_mov,
+  a64_new,
+  bytes_of,
+  x64_check_frame_align,
+  x64_mov_al_imm8,
+  x64_mov_m8_idx_r,
+  x64_new,
+}
+import Callconv.{
+  AbiViolation,
+  check_64bit_split_safe,
+  check_async_buffer_pinned,
+  check_c_string_safe,
+  check_callee_saved_and_reserved,
+  check_float_width,
+  check_indirect_return,
+  check_narrow_int_promotion,
+  check_red_zone,
+  check_stack_alignment,
+  check_stdio_flushed_before_raw_fd,
+  check_struct_passing,
+  check_unwind_boundary,
+  check_vararg_site,
+  check_win64_shadow_space,
+  plan_call,
+}
+import Egl.{
+  EGL_NONE,
+  EGL_RED_SIZE,
+  EGL_WIDTH,
+  EglError,
+  validate_egl_attrib_attrs,
+  validate_egl_int_attrs,
+}
+import Layout.{
+  CArray,
+  CBool,
+  CField,
+  CLong,
+  CStruct,
+  Cf32,
+  Cf64,
+  Ci16,
+  Ci32,
+  Ci8,
+  Cu64,
+  Cu8,
+  DuplicateField,
+  EmptyAggregate,
+  InvalidAlign,
+  MAX_INT,
+  NegativeOffset,
+  Ptr,
+  SizeOverflow,
+  ZeroArrayLen,
+  align_up,
+  layout_struct,
+  type_size_align,
+}
+import Linker.{
+  Dll,
+  Dylib,
+  LinkerError,
+  chained_fixup_next,
+  check_ordinal,
+  emit_elf64_dynamic,
+  emit_macho_dynamic,
+  emit_pe32_plus,
+  segments_disjoint,
+  verify_elf64_invariants,
+  verify_macho_invariants,
+  verify_pe32_invariants,
+}
+import Target.{LinuxAarch64, LinuxX64, MacOsArm64, MacOsX64, WindowsX64}
+import Std.Bytes.{Bytes}
+
+fn rejected(ok: Bool) -> Bool {
+  !ok
+}
+
+@test
+fn all_calling_convention_and_runtime_failure_modes_are_blocked() {
+  # 1-5: Stack alignment across all 5 targets
+  assert rejected(
+    {
+      check_stack_alignment(MacOsArm64, 8)
+      True
+    } escape {
+      AbiViolation("STACK_ALIGN_16", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_stack_alignment(MacOsX64, 8)
+      True
+    } escape {
+      AbiViolation("STACK_ALIGN_16", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_stack_alignment(LinuxX64, 8)
+      True
+    } escape {
+      AbiViolation("STACK_ALIGN_16", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_stack_alignment(LinuxAarch64, 8)
+      True
+    } escape {
+      AbiViolation("STACK_ALIGN_16", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_stack_alignment(WindowsX64, 8)
+      True
+    } escape {
+      AbiViolation("STACK_ALIGN_16", _) -> False
+    },
+  )
+
+  # 6-7: Win64 shadow space & 5th argument offset
+  assert rejected(
+    {
+      check_win64_shadow_space(WindowsX64, 0, 32)
+      True
+    } escape {
+      AbiViolation("WIN64_SHADOW_SPACE", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_win64_shadow_space(WindowsX64, 32, 0)
+      True
+    } escape {
+      AbiViolation("WIN64_ARG5_OFFSET", _) -> False
+    },
+  )
+
+  # 8-10: Variadic ABI divergence (Darwin arm64, SysV al, Win64 FP dual-slot)
+  assert rejected(
+    {
+      check_vararg_site(MacOsArm64, True, 0, 0, True, True)
+      True
+    } escape {
+      AbiViolation("DARWIN_ARM64_VARARG_IN_REG", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_vararg_site(MacOsX64, True, 0, 2, False, True)
+      True
+    } escape {
+      AbiViolation("SYSV_VARARG_AL", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_vararg_site(LinuxX64, True, 9, 1, False, True)
+      True
+    } escape {
+      AbiViolation("SYSV_VARARG_AL", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_vararg_site(WindowsX64, True, 0, 0, False, False)
+      True
+    } escape {
+      AbiViolation("WIN64_VARARG_FP_UNMIRRORED", _) -> False
+    },
+  )
+
+  # 11-12: Float width mismatches (silent black pixel / corrupted float!)
+  assert rejected(
+    {
+      check_float_width(Cf32, Cf64)
+      True
+    } escape {
+      AbiViolation("FLOAT_WIDTH_F64_TO_F32", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_float_width(Cf64, Cf32)
+      True
+    } escape {
+      AbiViolation("FLOAT_WIDTH_F32_TO_F64", _) -> False
+    },
+  )
+
+  # 13-15: Indirect return ptr (arm64 x8, SysV rdi, Win64 rcx)
+  s24 = CStruct([CField("a", Cu64), CField("b", Cu64), CField("c", Cu64)])
+  assert rejected(
+    {
+      check_indirect_return(plan_call(MacOsArm64, [Ptr], [], Some(s24)), False)
+      True
+    } escape {
+      AbiViolation("SRET_PTR_MISSING", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_indirect_return(plan_call(LinuxX64, [Ptr], [], Some(s24)), False)
+      True
+    } escape {
+      AbiViolation("SRET_PTR_MISSING", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_indirect_return(plan_call(WindowsX64, [Ptr], [], Some(s24)), False)
+      True
+    } escape {
+      AbiViolation("SRET_PTR_MISSING", _) -> False
+    },
+  )
+
+  # 16-18: Struct passing laws (Win64 non-pow2, AAPCS64 >16B non-HFA, SysV >16B)
+  s3 = CStruct([CField("r", Cu8), CField("g", Cu8), CField("b", Cu8)])
+  assert rejected(
+    {
+      check_struct_passing(WindowsX64, s3, True)
+      True
+    } escape {
+      AbiViolation("WIN64_STRUCT_BY_VAL", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_struct_passing(MacOsArm64, s24, True)
+      True
+    } escape {
+      AbiViolation("AAPCS64_LARGE_STRUCT_BY_VAL", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_struct_passing(LinuxX64, s24, True)
+      True
+    } escape {
+      AbiViolation("SYSV_LARGE_STRUCT_BY_VAL", _) -> False
+    },
+  )
+
+  # 19-22: Callee-saved / reserved registers / broken frame pointer
+  assert rejected(
+    {
+      check_callee_saved_and_reserved(MacOsArm64, [], [], False)
+      True
+    } escape {
+      AbiViolation("FRAME_POINTER_BROKEN", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_callee_saved_and_reserved(MacOsArm64, [18], [], True)
+      True
+    } escape {
+      AbiViolation("DARWIN_X18_CLOBBERED", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_callee_saved_and_reserved(WindowsX64, [6], [], True)
+      True
+    } escape {
+      AbiViolation("WIN64_RDI_RSI_CLOBBERED", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_callee_saved_and_reserved(WindowsX64, [], [6], True)
+      True
+    } escape {
+      AbiViolation("CALLEE_SAVED_FPR_CLOBBERED", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_callee_saved_and_reserved(LinuxAarch64, [], [12], True)
+      True
+    } escape {
+      AbiViolation("CALLEE_SAVED_FPR_CLOBBERED", _) -> False
+    },
+  )
+
+  # 23-25: Red-zone misuse
+  assert rejected(
+    {
+      check_red_zone(WindowsX64, True, True)
+      True
+    } escape {
+      AbiViolation("RED_ZONE_UNAVAILABLE", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_red_zone(LinuxAarch64, True, True)
+      True
+    } escape {
+      AbiViolation("RED_ZONE_UNAVAILABLE", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_red_zone(LinuxX64, True, False)
+      True
+    } escape {
+      AbiViolation("RED_ZONE_NON_LEAF", _) -> False
+    },
+  )
+
+  # 26-28: Narrow integer sign extension & CBool normalization
+  assert rejected(
+    {
+      check_narrow_int_promotion(CBool, 42, True)
+      True
+    } escape {
+      AbiViolation("BOOL_UNNORMALIZED", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_narrow_int_promotion(Ci8, -1, False)
+      True
+    } escape {
+      AbiViolation("NARROW_SIGN_EXTEND", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_narrow_int_promotion(Ci16, -32, False)
+      True
+    } escape {
+      AbiViolation("NARROW_SIGN_EXTEND", _) -> False
+    },
+  )
+
+  # 29-33: Emela runtime & self-host boundaries
+  assert rejected(
+    {
+      check_c_string_safe("ok\u{0000}cut")
+      True
+    } escape {
+      AbiViolation("CSTR_EMBEDDED_NUL", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_async_buffer_pinned(True, False)
+      True
+    } escape {
+      AbiViolation("ASYNC_RC_UAF", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_unwind_boundary(True, True)
+      True
+    } escape {
+      AbiViolation("LONGJMP_SKIPS_RELEASE", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_stdio_flushed_before_raw_fd(True, False)
+      True
+    } escape {
+      AbiViolation("STDIO_UNFLUSHED_BEFORE_RAW_WRITE", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_64bit_split_safe(1, 0, True)
+      True
+    } escape {
+      AbiViolation("INT32_TRUNCATION", _) -> False
+    },
+  )
+
+  # 34: LP64 vs LLP64 CLong mismatch caught by layout
+  assert type_size_align(WindowsX64, CLong) != type_size_align(LinuxX64, CLong)
+}
+
+@test
+fn all_layout_asm_linker_and_egl_failure_modes_are_blocked() {
+  # Layout overflows & bad inputs
+  assert rejected(
+    {
+      align_up(MAX_INT - 3, 8)
+      True
+    } escape {
+      SizeOverflow(_, _) -> False
+    },
+  )
+  assert rejected(
+    {
+      align_up(1, 3)
+      True
+    } escape {
+      InvalidAlign(_) -> False
+    },
+  )
+  assert rejected(
+    {
+      align_up(-4, 4)
+      True
+    } escape {
+      NegativeOffset(_) -> False
+    },
+  )
+  assert rejected(
+    {
+      layout_struct(LinuxX64, [])
+      True
+    } escape {
+      EmptyAggregate -> False
+    },
+  )
+  assert rejected(
+    {
+      layout_struct(LinuxX64, [CField("a", Ci32), CField("a", Ci32)])
+      True
+    } escape {
+      DuplicateField(_) -> False
+    },
+  )
+  assert rejected(
+    {
+      type_size_align(LinuxX64, CArray(Ci32, 0))
+      True
+    } escape {
+      ZeroArrayLen(_) -> False
+    },
+  )
+
+  # Assembler hazards
+  assert a64_code_sp_vs_xzr(True, 9) != a64_code_sp_vs_xzr(False, 9)
+  assert rejected(
+    {
+      a64_encode_sub_sp(8)
+      True
+    } escape {
+      AsmError("A64_SP_ALIGN", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      a64_encode_ldr64(0, 31, 3)
+      True
+    } escape {
+      AsmError("A64_LDR64_OFF", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      a64_encode_adrp(0, 1048576)
+      True
+    } escape {
+      AsmError("A64_ADRP_RANGE", _) -> False
+    },
+  )
+  assert a64_check_adrp_delta(0, 0x4000) == 4
+  assert rejected(
+    {
+      a64_mov(a64_new(), Gp(0), Xzr)
+      a64_mov(a64_new(), Sp, Sp)
+      True
+    } escape {
+      AsmError("A64_SP_AS_GP", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      x64_check_frame_align(6, 80)
+      True
+    } escape {
+      AsmError("X64_RSP_ALIGN", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      x64_mov_al_imm8(x64_new(), -1)
+      True
+    } escape {
+      AsmError("X64_BAD_AL", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      x64_mov_m8_idx_r(x64_new(), Rdi, Rsp, Rax)
+      True
+    } escape {
+      AsmError("X64_SIB_BASE", _) -> False
+    },
+  )
+
+  # Linker hazards
+  assert rejected(
+    {
+      emit_macho_dynamic(
+        True,
+        bytes_of([0xC0, 0x03, 0x5F, 0xD6]),
+        Bytes.empty(),
+        0,
+        "x",
+        [Dylib("@rpath/foo.dylib", ["f"])],
+        [],
+      )
+      True
+    } escape {
+      LinkerError("MISSING_LC_RPATH", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      check_ordinal(5, 2)
+      True
+    } escape {
+      LinkerError("BAD_LIB_ORDINAL", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      emit_elf64_dynamic(
+        False,
+        "/lib64/ld-linux-x86-64.so.2",
+        [],
+        ["exit"],
+        bytes_of([0xC3]),
+        Bytes.empty(),
+        0,
+      )
+      True
+    } escape {
+      LinkerError("NO_DT_NEEDED", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      emit_pe32_plus(Bytes.empty(), 0, [Dll("KERNEL32.DLL", ["ExitProcess"])])
+      True
+    } escape {
+      LinkerError("EMPTY_TEXT", _) -> False
+    },
+  )
+  assert !segments_disjoint(0x1000, 0x2000, 0x2FFF, 0x1000)
+  assert chained_fixup_next(511, 1024, 512) == 0
+
+  # Verifier catches corrupted magics across all 3 container formats
+  assert rejected(
+    {
+      verify_macho_invariants(
+        bytes_of(
+          [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+          ],
+        ),
+        True,
+      )
+      True
+    } escape {
+      LinkerError("MACHO_BAD_MAGIC", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      verify_elf64_invariants(
+        Bytes.from_list(List.map(List.range(0, 64), |_| 0)) |> Option.or(Bytes.empty()),
+        False,
+      )
+      True
+    } escape {
+      LinkerError("ELF_BAD_MAGIC", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      verify_pe32_invariants(
+        Bytes.from_list(List.map(List.range(0, 600), |_| 0)) |> Option.or(Bytes.empty()),
+      )
+      True
+    } escape {
+      LinkerError("PE_BAD_MZ", _) -> False
+    },
+  )
+
+  # EGL hazards
+  assert rejected(
+    {
+      validate_egl_int_attrs([EGL_WIDTH, 16])
+      True
+    } escape {
+      EglError("EGL_MISSING_NONE", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      validate_egl_int_attrs([EGL_WIDTH, -1, EGL_NONE])
+      True
+    } escape {
+      EglError("EGL_BAD_DIMENSION", _) -> False
+    },
+  )
+  assert rejected(
+    {
+      validate_egl_attrib_attrs([EGL_NONE], 4)
+      True
+    } escape {
+      EglError("EGL_ATTRIB_WIDTH", _) -> False
+    },
+  )
+  _ = EGL_RED_SIZE
+}
