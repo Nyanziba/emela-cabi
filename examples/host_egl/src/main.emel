@@ -23,7 +23,17 @@ import Std.Console.{Console, SystemConsole}
 @external(c, "./egl_host.c", "emela_host_egl_probe")
 fn host_egl_probe(hex: String) -> String
 
-fn run_platform_probe() -> String fails AbiViolation | EglError | AsmError | LinkerError {
+effect EglHost {
+  fn run_probe(hex: String) -> String
+}
+
+handler SystemEglHost: EglHost {
+  fn run_probe(hex) { host_egl_probe(hex) }
+}
+
+fn run_platform_probe() -> String
+  fails AbiViolation | EglError | AsmError | LinkerError
+  uses { EglHost } {
   check_stack_alignment(MacOsArm64, 0)
   check_stdio_flushed_before_raw_fd(True, True)
   validate_egl_int_attrs(
@@ -44,11 +54,12 @@ fn run_platform_probe() -> String fails AbiViolation | EglError | AsmError | Lin
     ],
   )
   bin = emit_macos_arm64_cgl_gl_probe(0x3E4CCCCD, 0x3ECCCCCD, 0x3F4CCCCD, 0x3F800000)
-  host_egl_probe(Bytes.to_hex(bin))
+  e <- EglHost
+  e.run_probe(Bytes.to_hex(bin))
 }
 
 fn main() {
-  with SystemConsole {
+  with SystemConsole, SystemEglHost {
     console <- Console
     res = run_platform_probe() escape {
       AbiViolation(code:, detail:) -> "#{code}: #{detail}"

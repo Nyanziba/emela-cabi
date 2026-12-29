@@ -45,16 +45,18 @@ fn fmt_sp_xzr(use_sp: Bool, rd: Int) -> String {
 }
 
 fn fmt_layout_size(name: String) -> String {
-  layout = name match {
-    "vkBufferCI"           -> vk_buffer_create_info_layout(MacOsArm64)
-    "vkShaderModuleCI"     -> vk_shader_module_create_info_layout(LinuxX64)
-    "vkWriteDescriptorSet" -> vk_write_descriptor_set_layout(LinuxX64)
-    "vkComputePipelineCI"  -> vk_compute_pipeline_ci_layout(WindowsX64)
-    "mtlSize"              -> mtl_size_layout(MacOsArm64)
-    "vec3"                 -> vec3_layout(WindowsX64)
-    _                      -> vec4_layout(MacOsArm64)
-  }
-  "ok:#{layout.size}" escape {
+  {
+    layout = name match {
+      "vkBufferCI"           -> vk_buffer_create_info_layout(MacOsArm64)
+      "vkShaderModuleCI"     -> vk_shader_module_create_info_layout(LinuxX64)
+      "vkWriteDescriptorSet" -> vk_write_descriptor_set_layout(LinuxX64)
+      "vkComputePipelineCI"  -> vk_compute_pipeline_ci_layout(WindowsX64)
+      "mtlSize"              -> mtl_size_layout(MacOsArm64)
+      "vec3"                 -> vec3_layout(WindowsX64)
+      _                      -> vec4_layout(MacOsArm64)
+    }
+    "ok:#{layout.size}"
+  } escape {
     InvalidAlign(align:)     -> "InvalidAlign:#{align}"
     NegativeOffset(value:)   -> "NegativeOffset:#{value}"
     SizeOverflow(lhs:, rhs:) -> "SizeOverflow:#{lhs}:#{rhs}"
